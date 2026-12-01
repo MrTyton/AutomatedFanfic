@@ -25,6 +25,7 @@ AutomatedFanfic is a multi-threaded, parallel fanfiction downloader and library 
     - [Apprise](#apprise)
     - [Web Dashboard](#web-dashboard)
     - [Process Management](#process-management)
+    - [Library Update Poller](#library-update-poller)
   - [Anti-Bot & FlareSolverr](#anti-bot--flaresolverr)
   - [Model Context Protocol (MCP)](#model-context-protocol-mcp)
 
@@ -156,7 +157,7 @@ Most configuration fields are applied immediately — no Docker restart required
 
 | Reload behavior | Fields |
 |---|---|
-| **Immediate (hot)** | All `[email]`, `[calibre]`, `[pushbullet]`, `[apprise]`, `[retry]`, `[process]` fields |
+| **Immediate (hot)** | All `[email]`, `[calibre]`, `[pushbullet]`, `[apprise]`, `[retry]`, `[process]`, `[library_poller]` fields |
 | **Web server restart** | `web.host`, `web.port` (the web dashboard restarts automatically — no container restart needed) |
 | **App restart required** | Only fields not covered above (in practice, none under normal use) |
 
@@ -418,7 +419,8 @@ log_file_path = "/data/automatedfanfic.log"
 - **Live Config Editor**: Edit `config.toml` directly from the browser with instant hot-reload for supported fields
 - **Story Diagnostics**: Comprehensive story autopsy modal inspecting active state, Calibre book records, retry history, and relevant logs
 - **Log Streaming & Search**: Real-time unified log viewer with component filtering, attempt-block collapsing, and persistent file log fallback
-- **Activity Feed & History**: Searchable, paginated history of all downloads, retries, email checks, and notifications
+- **Activity Feed & History**: Searchable, paginated history of all downloads, retries, email checks, and notifications — with source badges (`Email`, `Poller`, `Manual`) showing where each download originated
+- **Library Poller View**: Per-site daily check budgets, currently active probes, tier breakdowns with hover tooltips, **Up Next** scheduled checks (with detected posting schedules), **Recently Checked** outcomes, and one-click **Sync Now**
 - **Add URLs**: Manually inject individual fanfiction URLs or full series/collection links with optional force update
 
 **Docker Setup:**
@@ -520,6 +522,41 @@ signal_timeout = 10.0
 
 All `[process]` fields support hot-reload.
 
+### Library Update Poller
+
+When an archive's email update alerts stop working (such as FanFiction.net email outages), the **Library Update Poller** can proactively check `In-Progress` stories already in your Calibre library without hammering the site or tripping Cloudflare/FlareSolverr limits.
+
+**How it works:**
+- **Calibre Bulk Sync & INI Auto-Detection:** Periodically queries Calibre (via HTTP Content Server or `calibredb`) for `In-Progress` stories on each enabled site. Status tags (`In-Progress`, `Completed`, `Oneshot`) are automatically derived from your FanFicFare `personal.ini` / `defaults.ini` unless explicitly overridden.
+- **Lightweight Metadata-Only Probes:** Checks flow through the normal `Coordinator` → `url_worker` pipeline (preserving Domain Locking, `personal.ini`, cookies, and FlareSolverr sessions, while yielding to real email/manual downloads). Workers fetch only remote story metadata without exporting EPUBs from Calibre, and only run the full download/Calibre update/notification pipeline when a new chapter, newer update date, or `Completed` status change is detected.
+- **Schedule-Aware Prediction (`+6h` Buffer):** Analyzes each story's rolling download history to detect repeating posting schedules — single or multi-day weekday patterns (e.g. `Sat`, `Tue/Thu`, `Mon/Wed/Fri`) plus typical posting hour, or multi-week cadences (`Every ~14d`, `Monthly (~30d)`). Checks are scheduled ~6 hours *after* the expected upload window and automatically recalibrate as new chapters land (falling back to adaptive tiers if a scheduled story goes on hiatus).
+- **Adaptive Tiers (Fallback & Staggered Dormant Sweep):** Stories without a detected schedule fall into four age-based tiers (`Hot`, `Warm`, `Cool`, `Dormant`), staggered on initial sync and ranked by normalized overdue ratio so active stories take priority without starving older dormant fics.
+- **Automatic Cleanup:** Stories that flip to `Completed` remotely or return `StoryDoesNotExist` (`Deleted`) are permanently deactivated so they stop consuming daily check budget.
+
+```toml
+[library_poller]
+enabled = true
+library_sync_interval_hours = 6.0
+tick_interval_seconds = 60.0
+
+[library_poller.sites.fanfiction]
+enabled = true
+max_checks_per_day = 24
+min_interval_minutes = 30.0
+hot_max_age_days = 14
+hot_interval_days = 1.5
+warm_max_age_days = 90
+warm_interval_days = 7.0
+cool_max_age_days = 365
+cool_interval_days = 21.0
+dormant_interval_days = 60.0
+# Optional overrides (leave empty to auto-detect from personal.ini / defaults.ini):
+# include_tags = ["In-Progress"]
+# exclude_tags = ["Completed", "Oneshot", "Abandoned"]
+```
+
+All `[library_poller]` settings are hot-reloadable and editable directly from the **Configuration → Library Poller** panel in the Web Dashboard.
+
 ## Anti-Bot & FlareSolverr
 
 Many fanfiction archives (such as FanFiction.Net, Royal Road, and others) employ Cloudflare or custom anti-bot protections. AutomatedFanfic includes dedicated anti-bot subsystems to ensure reliable downloads:
@@ -538,7 +575,7 @@ The server provides 25+ specialized tools:
 - **System Overview & Health**: `get_system_overview`, `test_calibre_connection`, `test_email_connection`, `test_antibot_status`
 - **Queue & Lock Inspection**: `inspect_queues`, `inspect_coordinator_locks`, `inspect_cookiejar`
 - **History & Diagnostics**: `get_story_diagnostics`, `get_story_history`, `query_download_history`, `query_retry_history`, `query_logs`
-- **Live Controls & Interventions**: `inject_download`, `cancel_download`, `retry_now`, `retry_all_waiting`, `redownload_from_scratch`, `restart_daemon`, `toggle_site`
+- **Live Controls & Interventions**: `inject_download`, `cancel_download`, `retry_now`, `retry_all_waiting`, `redownload_from_scratch`, `restart_daemon`, `toggle_site`, `get_poller_status`, `trigger_library_sync`
 
 ### Connecting an MCP Client
 
