@@ -4,7 +4,7 @@
 # Core notification and configuration libraries
 apprise==2.3.0
 pydantic==2.14.4
-pydantic-settings==2.16.3
+pydantic-settings==2.16.4
 
 # HTTP requests and web scraping
 requests==2.34.2
@@ -16,7 +16,7 @@ curl-cffi>=0.17.0
 beautifulsoup4==4.15.0
 html2text==2025.4.15
 html5lib==1.1
-soupsieve==4.1.3
+soupsieve==4.1.4
 
 # Text encoding and character detection
 chardet==7.7.0
@@ -25,7 +25,7 @@ webencodings==0.6.1
 
 # Network and security
 certifi==2026.11.20
-idna==3.20
+idna==3.21
 urllib3==2.8.0
 imapclient==4.3.0
 argon2-cffi>=25.1.0
@@ -41,8 +41,8 @@ python-dateutil==4.0.0
 pyparsing==3.3.3
 
 # Web server and API
-fastapi==0.165.0
-uvicorn[standard]==0.54.0
+fastapi==0.165.1
+uvicorn[standard]==0.55.0
 websockets==17.4
 httpx>=0.29.0
 
