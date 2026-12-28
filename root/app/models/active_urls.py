@@ -15,7 +15,14 @@ from models.queue_types import IngressQueue, WaitingQueue, WorkerQueues
 
 
 class ActiveUrlEntry(TypedDict, total=False):
-    """Type for a single URL's tracking entry in the shared active_urls dict."""
+    """Type for a single URL's tracking entry in the shared active_urls dict.
+
+    ``progress`` is an integer percentage (0-100) of the in-flight FanFicFare
+    chapter download; ``progress_detail`` is an optional human-readable phase
+    label (e.g. "Adding to Calibre…"). Both are cleared by the queued,
+    processing, waiting, and failed transitions so stale percentages never
+    linger on a re-queued or retried URL.
+    """
 
     status: Required[str]
     site: NotRequired[str]
@@ -29,6 +36,8 @@ class ActiveUrlEntry(TypedDict, total=False):
     wait_until: NotRequired[float]
     delay_seconds: NotRequired[float]
     retry_count: NotRequired[int]
+    progress: NotRequired[int]
+    progress_detail: NotRequired[str]
 
 
 ActiveUrlsDict = MutableMapping[str, ActiveUrlEntry]
@@ -73,11 +82,14 @@ def mark_url_queued(
     When `merge=False` (default), writes a fresh dictionary (clearing any prior
     `heap_gen` token so stale waiter entries are dropped). When `merge=True`,
     merges into the existing entry while removing any keys in `pop_keys`.
+    Stale `progress` fields are always dropped.
     """
     try:
         entry = dict(active_urls.get(url, {})) if merge else {}
         for k in pop_keys:
             entry.pop(k, None)
+        entry.pop("progress", None)
+        entry.pop("progress_detail", None)
         if site is not None:
             entry["site"] = site
         if title is not None:
@@ -107,6 +119,8 @@ def mark_url_processing(
             existing.setdefault("site", site)
         existing.setdefault("queued_at", time.time())
         existing["status"] = "processing"
+        existing.pop("progress", None)
+        existing.pop("progress_detail", None)
         active_urls[url] = cast(ActiveUrlEntry, existing)
     except Exception:
         pass
@@ -126,6 +140,32 @@ def update_url_title(
             existing["site"] = site
         existing["title"] = title
         existing["status"] = status
+        active_urls[url] = cast(ActiveUrlEntry, existing)
+    except Exception:
+        pass
+
+
+def update_url_progress(
+    active_urls: ActiveUrlsDict,
+    url: str,
+    *,
+    progress: int | None = None,
+    progress_detail: str | None = None,
+) -> None:
+    """Merge download progress into `url`'s entry using the read-copy-reassign pattern.
+
+    `progress` is an integer percentage 0-100 (clamped to that range);
+    `progress_detail` is an optional human-readable phase label. Passing `None`
+    for a parameter leaves that field unchanged, so callers update one field at
+    a time as the download moves through the FFF download and Calibre add
+    phases.
+    """
+    try:
+        existing = dict(active_urls.get(url, {}))
+        if progress is not None:
+            existing["progress"] = max(0, min(100, int(progress)))
+        if progress_detail is not None:
+            existing["progress_detail"] = progress_detail
         active_urls[url] = cast(ActiveUrlEntry, existing)
     except Exception:
         pass
@@ -171,6 +211,8 @@ def mark_url_waiting(
             existing["delay_seconds"] = delay_seconds
         if retry_count is not None:
             existing["retry_count"] = retry_count
+        existing.pop("progress", None)
+        existing.pop("progress_detail", None)
         active_urls[url] = cast(ActiveUrlEntry, existing)
         return True
     except Exception:
@@ -189,6 +231,8 @@ def mark_url_failed(
         entry = dict(active_urls[url])
         entry["status"] = "failed"
         entry["error"] = error_message
+        entry.pop("progress", None)
+        entry.pop("progress_detail", None)
         active_urls[url] = cast(ActiveUrlEntry, entry)
     except Exception:
         pass

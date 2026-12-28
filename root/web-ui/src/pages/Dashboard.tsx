@@ -80,6 +80,8 @@ interface InFlightItem {
     action?: string
     delay_minutes?: number
     error_message?: string
+    progress?: number
+    progress_detail?: string
 }
 
 function SiteBadge({ site }: { site?: string }) {
@@ -90,6 +92,25 @@ function SiteBadge({ site }: { site?: string }) {
             <span>{info.name}</span>
         </span>
     )
+}
+
+function ProgressBar({ progress, detail }: { progress?: number; detail?: string }) {
+    if (typeof progress === 'number') {
+        const clamped = Math.max(0, Math.min(100, progress))
+        return (
+            <div
+                className="determinate-bar"
+                role="progressbar"
+                aria-valuenow={clamped}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                title={detail || `Downloading… ${clamped}%`}
+            >
+                <div className="determinate-bar-fill" style={{ width: `${clamped}%` }} />
+            </div>
+        )
+    }
+    return <div className="indeterminate-bar" />
 }
 
 function StoryUrlLink({ url }: { url: string }) {
@@ -419,6 +440,8 @@ export default function Dashboard({ data }: Props) {
             source: a.source,
             stage: 'processing' as const,
             started_at: a.started_at,
+            progress: a.progress,
+            progress_detail: a.progress_detail,
         })),
         ...queuedItems.map((q) => ({
             url: q.url,
@@ -1152,7 +1175,19 @@ export default function Dashboard({ data }: Props) {
                                                                 }}
                                                             >
                                                                 <span style={{ color: 'var(--warning)' }}>
-                                                                    Downloading…
+                                                                    {item.progress_detail || 'Downloading…'}
+                                                                    {typeof item.progress === 'number' && (
+                                                                        <span
+                                                                            className="tabular-nums"
+                                                                            style={{
+                                                                                marginLeft: '0.4rem',
+                                                                                color: 'var(--text)',
+                                                                                fontWeight: 600,
+                                                                            }}
+                                                                        >
+                                                                            {Math.max(0, Math.min(100, item.progress))}%
+                                                                        </span>
+                                                                    )}
                                                                 </span>
                                                                 <span
                                                                     className="tabular-nums"
@@ -1164,7 +1199,10 @@ export default function Dashboard({ data }: Props) {
                                                                     {formatElapsed(item.started_at, now)}
                                                                 </span>
                                                             </div>
-                                                            <div className="indeterminate-bar" />
+                                                            <ProgressBar
+                                                                progress={item.progress}
+                                                                detail={item.progress_detail}
+                                                            />
                                                             {latestLogByUrl[item.url]?.message && (
                                                                 <div
                                                                     style={{
@@ -1496,7 +1534,12 @@ export default function Dashboard({ data }: Props) {
                                         }}
                                     >
                                         <SiteBadge site={item.site} />
-                                        {item.stage === 'processing' && <div className="indeterminate-bar" />}
+                                        {item.stage === 'processing' && (
+                                            <ProgressBar
+                                                progress={item.progress}
+                                                detail={item.progress_detail}
+                                            />
+                                        )}
                                     </div>
 
                                     <div className="mobile-data-card-actions">

@@ -28,6 +28,7 @@ from models.active_urls import (
     mark_url_processing,
     mark_url_queued,
     remove_active_url,
+    update_url_progress,
     update_url_title,
 )
 from models import fanfic_info
@@ -281,6 +282,33 @@ def _handle_poll_check(
             ctx.active_polls.pop(site, None)
 
 
+def _run_fff_with_progress(
+    ctx: WorkerContext,
+    fanfic: fanfic_info.FanficInfo,
+    path_or_url: str,
+    temp_dir: str,
+) -> fff_runner.FanFicFareResult:
+    """Run a FanFicFare download with live chapter progress in `active_urls`.
+
+    Registers a thread-local progress sink for the duration of the download so
+    FFF's per-chapter notifications surface as `progress` (an integer 0-100)
+    on the shared active_urls entry. The sink is always cleared afterwards,
+    even when the download raises.
+    """
+    url = fanfic.url
+
+    def _on_progress(percent: float, _story_url: str) -> None:
+        update_url_progress(ctx.active_urls, url, progress=int(percent * 100))
+
+    fff_runner.register_progress_sink(_on_progress)
+    try:
+        return fff_runner.execute_fanficfare_direct(
+            ctx.calibre_client.cdb_info, fanfic, path_or_url, temp_dir
+        )
+    finally:
+        fff_runner.clear_progress_sink()
+
+
 def _process_task(
     fanfic: fanfic_info.FanficInfo,
     ctx: WorkerContext,
@@ -380,10 +408,8 @@ def _process_task(
             _worker_local.last_task_failed = True
             return handlers.check_active_removal(fanfic)
 
-        # 4. Execute FanFicFare via direct Python API
-        fff_result = fff_runner.execute_fanficfare_direct(
-            calibre_client.cdb_info, fanfic, path_or_url, temp_dir
-        )
+        # 4. Execute FanFicFare via direct Python API (with live progress reporting)
+        fff_result = _run_fff_with_progress(ctx, fanfic, path_or_url, temp_dir)
 
         # Silent no-op when a poller-triggered download finds equal chapters
         if fanfic.source == "poller" and handlers.is_poller_equal_chapters_noop(
@@ -420,9 +446,7 @@ def _process_task(
                 )
                 antibot.mark_site_anubis_protected(site)
                 cookies.set_site_cookiejar(site, updated_jar)
-                fff_result = fff_runner.execute_fanficfare_direct(
-                    calibre_client.cdb_info, fanfic, path_or_url, temp_dir
-                )
+                fff_result = _run_fff_with_progress(ctx, fanfic, path_or_url, temp_dir)
                 if not fff_result.has_failure:
                     ff_logging.log(
                         f"({site}) FanFicFare retry succeeded after Anubis resolution."
@@ -447,8 +471,8 @@ def _process_task(
                     ff_logging.log(
                         f"({site}) FlareSolverr session recovered. Retrying FanFicFare download..."
                     )
-                    fff_result = fff_runner.execute_fanficfare_direct(
-                        calibre_client.cdb_info, fanfic, path_or_url, temp_dir
+                    fff_result = _run_fff_with_progress(
+                        ctx, fanfic, path_or_url, temp_dir
                     )
                     if not fff_result.has_failure:
                         ff_logging.log(
@@ -495,6 +519,11 @@ def _process_task(
             return False  # Keep in active_urls; re-queued for force retry
 
         # 6. Integrate with Calibre (Process Addition)
+        update_url_progress(
+            active_urls,
+            fanfic.url,
+            progress_detail="Adding to Calibre…",
+        )
         probed_chapters: int | None = getattr(_worker_local, "probed_chapters", None)
         probed_completed = bool(getattr(_worker_local, "probed_completed", False))
         _worker_local.probed_chapters = None
@@ -724,6 +753,8 @@ def url_worker(
                                 if getattr(fanfic, "calibre_id", None):
                                     existing["calibre_id"] = fanfic.calibre_id
                                 existing["status"] = "waiting"
+                                existing.pop("progress", None)
+                                existing.pop("progress_detail", None)
                                 active_urls[fanfic.url] = cast(ActiveUrlEntry, existing)
                     except Exception as e:
                         ff_logging.log_failure(

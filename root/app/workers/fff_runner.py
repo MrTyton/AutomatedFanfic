@@ -8,13 +8,17 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 import functools
 import importlib.metadata
+import inspect
 import optparse
 from pathlib import Path
 import re
+import threading
 import traceback
+from collections.abc import Callable
 from typing import cast
 
 lazy from fanficfare import adapters as fff_adapters
+lazy from fanficfare.adapters import base_adapter as fff_base_adapter
 lazy from fanficfare import cli as fff_cli
 lazy from fanficfare import exceptions as fff_exceptions
 lazy from fanficfare.fetchers.base_fetcher import LWPCookieJar
@@ -117,6 +121,115 @@ def _parse_probe_date(value: object) -> date | None:
             except ValueError:
                 continue
     return None
+
+
+# ---------------------------------------------------------------------------
+# Live download progress interception (GitHub issue #207)
+# ---------------------------------------------------------------------------
+
+ProgressNotification = Callable[[float, str], None]
+# FFF-style progress callback: (fraction 0.0-1.0, story url).
+
+_PROGRESS_PATCH_MARKER = "_automatedfanfic_progress_patch"
+
+_progress_local = threading.local()
+_get_story_patch_lock = threading.Lock()
+_get_story_patch_attempted = False
+
+
+def _current_progress_sink() -> ProgressNotification | None:
+    """Return the progress sink registered for the current thread, if any."""
+    return getattr(_progress_local, "progress_sink", None)
+
+
+def register_progress_sink(sink: ProgressNotification) -> None:
+    """Register a progress sink for the calling thread's next FFF download.
+
+    The sink is stored thread-locally, so concurrent downloads in other worker
+    threads are unaffected. First use installs the idempotent,
+    signature-checked ``BaseSiteAdapter.getStory`` interception; if the
+    FanFicFare API has moved on, registration still succeeds and progress is
+    simply never reported (the dashboard falls back to its indeterminate bar).
+    """
+    _ensure_get_story_patched()
+    _progress_local.progress_sink = sink
+
+
+def clear_progress_sink() -> None:
+    """Clear the calling thread's progress sink (idempotent)."""
+    _progress_local.progress_sink = None
+
+
+def _make_get_story_wrapper(
+    original_get_story: Callable[..., object],
+) -> Callable[..., object]:
+    """Build a getStory wrapper that forwards chapter notifications to the sink.
+
+    The wrapper is fully transparent when no sink is registered: arguments and
+    return value pass through untouched. A caller-supplied ``notification``
+    callable is preserved and chained with the sink, and sink exceptions are
+    swallowed so a broken sink can never break a download.
+    """
+
+    @functools.wraps(original_get_story)
+    def wrapper(self: object, *args: object, **kwargs: object) -> object:
+        sink = _current_progress_sink()
+        if sink is None or args:
+            # No sink (or unexpected positional args): pass through unchanged.
+            return original_get_story(self, *args, **kwargs)
+
+        def notification(percent: float, url: str) -> None:
+            try:
+                sink(percent, url)
+            except Exception as exc:
+                ff_logging.log_debug(f"\tProgress callback failed: {exc}")
+
+        existing = kwargs.get("notification")
+        if existing is not None:
+            existing_fn = cast(Callable[[float, str], object], existing)
+
+            def chained(percent: float, url: str) -> None:
+                existing_fn(percent, url)
+                notification(percent, url)
+
+            kwargs["notification"] = chained
+        else:
+            kwargs["notification"] = notification
+        return original_get_story(self, **kwargs)
+
+    setattr(wrapper, _PROGRESS_PATCH_MARKER, True)
+    return wrapper
+
+
+def _ensure_get_story_patched() -> None:
+    """Install the getStory interception exactly once, guarded by FFF's API shape.
+
+    If FanFicFare renames ``BaseSiteAdapter``/``getStory`` or changes the
+    notification parameter, this silently gives up: downloads keep working and
+    the dashboard shows no percentage.
+    """
+    global _get_story_patch_attempted
+    if _get_story_patch_attempted:
+        return
+    with _get_story_patch_lock:
+        if _get_story_patch_attempted:
+            return
+        _get_story_patch_attempted = True
+        try:
+            adapter_cls = fff_base_adapter.BaseSiteAdapter
+            original_get_story = adapter_cls.getStory
+            if getattr(original_get_story, _PROGRESS_PATCH_MARKER, False):
+                return
+            params = list(inspect.signature(original_get_story).parameters.values())
+            if len(params) < 2 or params[1].name != "notification":
+                ff_logging.log_debug(
+                    "\tProgress reporting disabled: FanFicFare getStory signature changed"
+                )
+                return
+        except Exception as exc:
+            ff_logging.log_debug(f"\tProgress reporting disabled: {exc}")
+            return
+        adapter_cls.getStory = _make_get_story_wrapper(original_get_story)
 
 
 # ---------------------------------------------------------------------------
