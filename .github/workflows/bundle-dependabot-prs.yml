@@ -183,3 +183,316 @@ jobs:
 
           echo "included_prs_json=$INCLUDED_JSON" >> "$GITHUB_OUTPUT"
           echo "security=$SECURITY" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        if: steps.discover.outputs.has_work == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Prepare bundle branch
+        if: steps.discover.outputs.has_work == 'true'
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          INCLUDED='${{ steps.discover.outputs.included_prs_json }}'
+          RESUME='${{ steps.discover.outputs.bundle_pr_exists }}'
+
+          if [ "$RESUME" = "true" ]; then
+            echo "Resuming existing bundle branch..."
+            git fetch origin chore/dependabot-bundle
+            git checkout -B chore/dependabot-bundle origin/chore/dependabot-bundle
+            echo "bundle_ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch origin master
+          git checkout -B chore/dependabot-bundle origin/master
+
+          MERGED_PRS="[]"
+          COUNT=$(echo "$INCLUDED" | jq 'length')
+          for ((i = 0; i < COUNT; i++)); do
+            PR_NUMBER=$(echo "$INCLUDED" | jq -r ".[$i].number")
+            echo "Merging PR #$PR_NUMBER into the bundle branch..."
+            if ! git fetch origin "pull/$PR_NUMBER/head"; then
+              echo "::warning::Could not fetch head of PR #$PR_NUMBER; excluding it from this bundle."
+              continue
+            fi
+            # -X theirs: on a same-line conflict the later (newer) branch wins;
+            # non-conflicting changes from both branches are preserved.
+            if git merge --no-edit -X theirs FETCH_HEAD; then
+              MERGED_PRS=$(echo "$MERGED_PRS" | jq --argjson n "$PR_NUMBER" '. + [$n]')
+            else
+              git merge --abort || true
+              existing_exclusion=$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json comments --jq '.comments[].body' | grep -F "[dependabot-bundle-excluded]" || true)
+              if [ -z "$existing_exclusion" ]; then
+                EXCLUSION_COMMENT="[dependabot-bundle-excluded]"$'\n\n'"⏸️ **Could not be merged cleanly into the current dependency bundle**"$'\n\n'"This PR conflicts with the other pending dependency updates and was left out of the current bundle. It will be retried in a later bundle."
+                gh pr comment "$PR_NUMBER" --repo "$GH_REPO" --body "$EXCLUSION_COMMENT"
+              fi
+              echo "::warning::PR #$PR_NUMBER could not be merged cleanly; excluded from the bundle."
+            fi
+          done
+
+          MERGED_COUNT=$(echo "$MERGED_PRS" | jq 'length')
+          if [ "$MERGED_COUNT" -eq 0 ]; then
+            echo "No Dependabot PRs could be merged into a bundle this round."
+            echo "bundle_ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "merged_prs_json=$(echo "$MERGED_PRS" | jq -c .)" >> "$GITHUB_OUTPUT"
+          echo "bundle_ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Open bundle PR
+        if: steps.discover.outputs.has_work == 'true' && steps.prepare.outputs.bundle_ready == 'true' && steps.discover.outputs.bundle_pr_exists != 'true'
+        id: open-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          MERGED_JSON='${{ steps.prepare.outputs.merged_prs_json }}'
+          COUNT=$(echo "$MERGED_JSON" | jq 'length')
+
+          # Push first, then create the PR: GITHUB_TOKEN branch pushes do not
+          # trigger pull_request CI, but opening the PR does.
+          git push -f origin chore/dependabot-bundle
+
+          PR_LIST=""
+          for N in $(echo "$MERGED_JSON" | jq -r '.[]'); do
+            TITLE=$(gh pr view "$N" --repo "$GH_REPO" --json title --jq '.title')
+            PR_LIST="${PR_LIST}"$'\n'"- #${N} ${TITLE}"
+          done
+
+          BODY="Bundles the following Dependabot PRs into a single release:${PR_LIST}
+
+          Superseded PRs are closed automatically once this bundle merges.
+
+          [dependabot-bundle]"
+
+          gh pr create --base master --head chore/dependabot-bundle \
+            --title "chore: bundled dependency updates (${COUNT} PRs)" \
+            --body "$BODY"
+
+          BUNDLE_PR_NUMBER=$(gh pr view chore/dependabot-bundle --repo "$GH_REPO" --json number --jq '.number')
+          echo "bundle_pr_number=$BUNDLE_PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "Opened bundle PR #$BUNDLE_PR_NUMBER bundling $COUNT Dependabot PR(s)."
+
+      - name: Wait for bundle PR CI
+        if: steps.discover.outputs.has_work == 'true' && steps.prepare.outputs.bundle_ready == 'true'
+        id: wait-bundle
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COPILOT_TOKEN: ${{ secrets.COPILOT_TRIGGER_PAT }}
+        run: |
+          BUNDLE_PR="${{ steps.discover.outputs.bundle_pr_exists == 'true' && steps.discover.outputs.bundle_pr_number || steps.open-pr.outputs.bundle_pr_number }}"
+          echo "bundle_pr_number=$BUNDLE_PR" >> "$GITHUB_OUTPUT"
+
+          HEAD_SHA=$(gh pr view "$BUNDLE_PR" --repo "$GH_REPO" --json headRefOid --jq '.headRefOid')
+          echo "Waiting for CI checks on bundle PR #$BUNDLE_PR (commit $HEAD_SHA)..."
+
+          CHECKS_STATUS=""
+          waited=0
+          max_wait=1800
+          startup_grace=120
+
+          while [ $waited -lt $max_wait ]; do
+            pr_state=$(gh pr view "$BUNDLE_PR" --repo "$GH_REPO" --json state --jq '.state')
+            if [ "$pr_state" != "OPEN" ]; then
+              echo "::error::Bundle PR #$BUNDLE_PR is no longer open (state=$pr_state)."
+              exit 1
+            fi
+
+            runs_json=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$HEAD_SHA" --jq '[.workflow_runs[] | select(.name != "Auto-merge Dependabot PRs" and .name != "Bundle Dependabot PRs")]')
+            total_runs=$(echo "$runs_json" | jq 'length')
+
+            if [ "$total_runs" -eq 0 ]; then
+              if [ $waited -lt $startup_grace ]; then
+                echo "Waiting for CI workflow run to register on $HEAD_SHA... (${waited}s elapsed)"
+                sleep 15
+                waited=$((waited + 15))
+                continue
+              else
+                echo "::error::No CI workflow runs registered on $HEAD_SHA within ${startup_grace}s."
+                CHECKS_STATUS="failed"
+                break
+              fi
+            fi
+
+            latest_runs=$(echo "$runs_json" | jq 'group_by(.name) | map(max_by(.id))')
+            in_progress=$(echo "$latest_runs" | jq '[.[] | select(.status != "completed")] | length')
+
+            if [ "$in_progress" -gt 0 ]; then
+              summary=$(echo "$latest_runs" | jq -r '.[] | "\(.name): \(.status) (\(.conclusion // "pending"))"' | tr '\n' '; ')
+              echo "Bundle checks still running (${waited}s elapsed): $summary"
+              sleep 30
+              waited=$((waited + 30))
+              continue
+            fi
+
+            failed_runs=$(echo "$latest_runs" | jq '[.[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")] | length')
+            summary=$(echo "$latest_runs" | jq -r '.[] | "\(.name): \(.conclusion)"' | tr '\n' '; ')
+            echo "All bundle checks completed: $summary"
+
+            if [ "$failed_runs" -eq 0 ]; then
+              CHECKS_STATUS="passed"
+            else
+              CHECKS_STATUS="failed"
+            fi
+            break
+          done
+
+          if [ -z "$CHECKS_STATUS" ]; then
+            echo "::error::Timed out after ${max_wait}s waiting for bundle CI on $HEAD_SHA."
+            CHECKS_STATUS="failed"
+          fi
+
+          if [ "$CHECKS_STATUS" != "passed" ]; then
+            # If Copilot (or anyone) already pushed a fix, re-dispatch and let a
+            # later run resume instead of failing on a stale SHA.
+            NEW_SHA=$(gh pr view "$BUNDLE_PR" --repo "$GH_REPO" --json headRefOid --jq '.headRefOid')
+            if [ "$NEW_SHA" != "$HEAD_SHA" ]; then
+              echo "New commit detected on the bundle PR (${NEW_SHA}); re-dispatching so a later run resumes."
+              gh workflow run dependabot-auto-merge.yml --repo "$GH_REPO" --ref master || true
+              exit 0
+            fi
+
+            existing_request=$(gh pr view "$BUNDLE_PR" --repo "$GH_REPO" --json comments --jq '.comments[].body' | grep -F "[auto-copilot-bundle-fix]" || true)
+            if [ -z "$existing_request" ]; then
+              COPILOT_COMMENT="[auto-copilot-bundle-fix]"$'\n\n'"🤖 **Bundled dependency checks failed**"$'\n\n'"@copilot Please fix this dependency bundle PR so all required checks pass."$'\n\n'"Context:"$'\n'"- Repository: ${{ github.repository }}"$'\n'"- PR: #$BUNDLE_PR"$'\n'"- Trigger: Dependabot bundling automation"
+              GH_TOKEN="${COPILOT_TOKEN:-$GITHUB_TOKEN}" gh pr comment "$BUNDLE_PR" --repo "$GH_REPO" --body "$COPILOT_COMMENT"
+            fi
+
+            echo "::error::Bundle PR #$BUNDLE_PR checks failed; not merging. A later run will resume this bundle."
+            exit 1
+          fi
+
+      - name: Sync base version from origin/master
+        if: steps.discover.outputs.has_work == 'true' && steps.prepare.outputs.bundle_ready == 'true'
+        id: sync-base
+        run: |
+          git fetch origin master
+          BASE_VERSION=$(git show origin/master:release-versions/latest.txt | tr -d '[:space:]')
+          echo "base_version=$BASE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Base version on master: $BASE_VERSION"
+
+      - name: Bump version once for the whole bundle
+        if: steps.discover.outputs.has_work == 'true' && steps.prepare.outputs.bundle_ready == 'true'
+        id: version-bump
+        uses: ./.github/actions/bump-version
+        with:
+          bump-type: patch
+          reason: ${{ steps.discover.outputs.security == 'true' && 'security' || 'dependency' }}
+          current-version: ${{ steps.sync-base.outputs.base_version }}
+
+      - name: Commit version bump
+        if: steps.discover.outputs.has_work == 'true' && steps.prepare.outputs.bundle_ready == 'true' && steps.version-bump.outputs.version-changed == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          NEW_VERSION="${{ steps.version-bump.outputs.new-version }}"
+          if [ "${{ steps.discover.outputs.security }}" = "true" ]; then
+            COMMIT_MSG="chore: bump version to $NEW_VERSION for security updates"
+          else
+            COMMIT_MSG="chore: bump version to $NEW_VERSION for dependency updates"
+          fi
+          git add release-versions/latest.txt root/app/version.py pyproject.toml
+          git commit -m "$COMMIT_MSG"
+          git push origin HEAD
+
+      - name: Merge bundle PR
+        if: steps.discover.outputs.has_work == 'true' && steps.prepare.outputs.bundle_ready == 'true'
+        id: merge
+        timeout-minutes: 30
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BUNDLE_PR="${{ steps.wait-bundle.outputs.bundle_pr_number }}"
+
+          # Wait briefly if GitHub is still recomputing mergeability.
+          for _ in $(seq 1 15); do
+            PR_INFO=$(gh pr view "$BUNDLE_PR" --repo "$GH_REPO" --json state,isDraft,mergeable,mergeStateStatus)
+            MERGEABLE=$(echo "$PR_INFO" | jq -r '.mergeable')
+            MERGE_STATE=$(echo "$PR_INFO" | jq -r '.mergeStateStatus')
+            if [ "$MERGEABLE" != "UNKNOWN" ] && [ "$MERGE_STATE" != "UNKNOWN" ]; then
+              break
+            fi
+            sleep 2
+          done
+
+          transient_count=0
+          while true; do
+            set +e
+            merge_output=$(gh pr merge --repo "$GH_REPO" --squash --delete-branch "$BUNDLE_PR" 2>&1)
+            merge_exit=$?
+            set -e
+            echo "$merge_output"
+
+            if [ $merge_exit -eq 0 ]; then
+              echo "merge_result=success" >> "$GITHUB_OUTPUT"
+              break
+            elif echo "$merge_output" | grep -qiE "base branch was modified|try the merge again"; then
+              transient_count=$((transient_count + 1))
+              if [ $transient_count -ge 3 ]; then
+                echo "merge_result=failed" >> "$GITHUB_OUTPUT"
+                exit 1
+              fi
+              echo "Transient error (attempt $transient_count/3), retrying in 10s..."
+              sleep 10
+            else
+              # The bundle branch was fully resolved during assembly, so a real
+              # conflict here is unexpected; do not merge.
+              echo "merge_result=failed" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+          done
+
+      - name: Dispatch Docker build after successful merge
+        if: steps.discover.outputs.has_work == 'true' && steps.merge.outputs.merge_result == 'success'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BUNDLE_PR="${{ steps.wait-bundle.outputs.bundle_pr_number }}"
+          MERGED_SHA=$(gh pr view "$BUNDLE_PR" --repo "$GH_REPO" --json mergeCommit --jq '.mergeCommit.oid // empty')
+          if [ -n "$MERGED_SHA" ]; then
+            echo "Dispatching Docker build workflow for release at commit $MERGED_SHA..."
+            gh workflow run docker-image.yml --repo "$GH_REPO" --ref master -f ref="$MERGED_SHA"
+          else
+            echo "Dispatching Docker build workflow for release on master..."
+            gh workflow run docker-image.yml --repo "$GH_REPO" --ref master
+          fi
+
+      - name: Close superseded Dependabot PRs
+        if: steps.discover.outputs.has_work == 'true' && steps.merge.outputs.merge_result == 'success'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BUNDLE_PR="${{ steps.wait-bundle.outputs.bundle_pr_number }}"
+          gh pr view "$BUNDLE_PR" --repo "$GH_REPO" --json body --jq '.body' \
+            | grep -oE '^-[[:space:]]*#[0-9]+' \
+            | grep -oE '[0-9]+$' \
+            | while read -r N; do
+                gh pr close "$N" --repo "$GH_REPO" --comment "Superseded by bundled dependency update #${BUNDLE_PR} — merged as part of a single release." || true
+              done
+          echo "Superseded Dependabot PRs closed."
+
+      - name: Write job summary
+        if: steps.discover.outputs.has_work == 'true' && steps.merge.outputs.merge_result == 'success'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BUNDLE_PR="${{ steps.wait-bundle.outputs.bundle_pr_number }}"
+          {
+            echo "## Dependabot bundle merged"
+            echo ""
+            echo "- Bundle PR: #${BUNDLE_PR}"
+            echo "- New version: ${{ steps.version-bump.outputs.new-version }}"
+            echo "- Superseded PRs:"
+            gh pr view "$BUNDLE_PR" --repo "$GH_REPO" --json body --jq '.body' \
+              | grep -E '^- #[0-9]+' || true
+          } >> "$GITHUB_STEP_SUMMARY"
