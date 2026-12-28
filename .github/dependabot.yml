@@ -23,6 +23,28 @@ updates:
           - "minor"
           - "patch"
 
+  # Enable version updates for the web UI npm dependencies
+  - package-ecosystem: "npm"
+    directory: "/root/web-ui"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "America/New_York"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build"
+      include: "scope"
+    # Group all npm updates (including major) to reduce PR volume
+    groups:
+      npm-dependencies:
+        patterns:
+          - "*"
+        update-types:
+          - "major"
+          - "minor"
+          - "patch"
+
   # Enable version updates for GitHub Actions
   - package-ecosystem: "github-actions"
     directory: "/"
