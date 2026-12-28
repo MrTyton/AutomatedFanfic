@@ -16,10 +16,10 @@ curl-cffi>=0.17.1
 beautifulsoup4==4.15.0
 html2text==2025.4.15
 html5lib==1.1
-soupsieve==4.1.5
+soupsieve==4.1.6
 
 # Text encoding and character detection
-chardet==7.7.0
+chardet==7.8.0
 charset-normalizer==3.5.3
 webencodings==0.6.1
 
@@ -41,7 +41,7 @@ python-dateutil==4.0.0
 pyparsing==3.3.4
 
 # Web server and API
-fastapi==0.168.3
+fastapi==0.168.4
 uvicorn[standard]==0.58.0
 websockets==17.4
 httpx>=0.29.0
