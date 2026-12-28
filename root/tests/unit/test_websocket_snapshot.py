@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock
 
 from config import AppConfig, CalibreConfig, EmailConfig, RetryConfig
+from config.store import ConfigStore
 from models.active_urls import ActiveUrlsDict
 from web.dependencies import WebState
 from web.services.dashboard_snapshot import build_snapshot
@@ -81,6 +82,44 @@ class TestWebsocketSnapshot(unittest.TestCase):
         self.assertFalse(empty_snap.get("coordinator_paused"))
         self.assertEqual(empty_snap.get("disabled_sites"), [])
         self.assertIsNone(empty_snap.get("calibre_server_url"))
+
+    async def _async_test_email_watcher_status(self) -> None:
+        cfg = AppConfig(
+            email=EmailConfig(
+                email="user@test.com",
+                password="pw",
+                server="imap.test.com",
+                enabled=False,
+            ),
+            calibre=CalibreConfig(path="http://calibre.local:8080/#Library"),
+            retry=RetryConfig(),
+        )
+
+        # Config says disabled -> EmailWatcher shows disabled
+        state = WebState(config=cfg)
+        snap = await build_snapshot(state)
+        processes = snap.get("processes")
+        assert isinstance(processes, dict)
+        self.assertEqual(processes.get("EmailWatcher"), "disabled")
+        self.assertEqual(processes.get("Coordinator"), "running")
+
+        # ConfigStore value wins over the static config
+        state_store = WebState(
+            config=cfg, config_store=ConfigStore({"email.enabled": True})
+        )
+        store_snap = await build_snapshot(state_store)
+        store_processes = store_snap.get("processes")
+        assert isinstance(store_processes, dict)
+        self.assertEqual(store_processes.get("EmailWatcher"), "running")
+
+        # No config and no store -> defaults to running
+        empty_snap = await build_snapshot(WebState())
+        empty_processes = empty_snap.get("processes")
+        assert isinstance(empty_processes, dict)
+        self.assertEqual(empty_processes.get("EmailWatcher"), "running")
+
+    def test_email_watcher_status_sync_runner(self) -> None:
+        asyncio.run(self._async_test_email_watcher_status())
 
     def test_snapshot_sync_runner(self) -> None:
         asyncio.run(self._async_test_snapshot())

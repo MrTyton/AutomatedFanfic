@@ -613,6 +613,19 @@ async def clear_errors_action(state: Any, url: str | None) -> tuple[bool, str]:
     return True, "Errors cleared"
 
 
+def _email_ingest_enabled(state: Any) -> bool:
+    """Check whether email ingest is enabled (ConfigStore wins over static config)."""
+    if state.config_store is not None:
+        raw_email_enabled = state.config_store.get("email.enabled")
+        if isinstance(raw_email_enabled, bool):
+            return raw_email_enabled
+    if state.config is not None:
+        email_cfg = getattr(state.config, "email", None)
+        if email_cfg is not None:
+            return bool(getattr(email_cfg, "enabled", True))
+    return True
+
+
 def restart_daemon_action(state: Any, name: str) -> tuple[bool, str]:
     """Request restart of a daemon process or service."""
     name = name.strip()
@@ -623,6 +636,9 @@ def restart_daemon_action(state: Any, name: str) -> tuple[bool, str]:
             state.web_restart_event.set()
             return True, "Web server restart triggered"
         return False, "Web restart event unavailable"
+
+    if name_lower == "emailwatcher" and not _email_ingest_enabled(state):
+        return False, "Email ingest is disabled"
 
     if name_lower in (
         "supervisor",
@@ -708,6 +724,8 @@ def ingest_multiple_urls(
 
 def trigger_email_check_action(state: Any) -> tuple[bool, str]:
     """Trigger an immediate check of monitored email accounts."""
+    if not _email_ingest_enabled(state):
+        return False, "Email ingest is disabled"
     if state.check_emails_event is None:
         return False, "Email check event not configured"
     state.check_emails_event.set()

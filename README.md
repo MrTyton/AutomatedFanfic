@@ -157,9 +157,9 @@ Most configuration fields are applied immediately — no Docker restart required
 
 | Reload behavior | Fields |
 |---|---|
-| **Immediate (hot)** | All `[email]`, `[calibre]`, `[pushbullet]`, `[apprise]`, `[retry]`, `[process]`, `[library_poller]` fields |
+| **Immediate (hot)** | All `[email]` fields (toggling `enabled` parks/resumes the EmailWatcher live), plus `[calibre]`, `[pushbullet]`, `[apprise]`, `[retry]`, `[process]`, `[library_poller]` fields |
 | **Web server restart** | `web.host`, `web.port` (the web dashboard restarts automatically — no container restart needed) |
-| **App restart required** | Only fields not covered above (in practice, none under normal use) |
+| **App restart required** | `process.restart_delay`, `process.enable_monitoring`, `process.worker_timeout`, `process.signal_timeout` (read once at startup) |
 
 ### Environment Variable Overrides
 
@@ -208,6 +208,7 @@ In order for the script to work, you have to fill out the email login informatio
 
 ```toml
 [email]
+enabled = true
 email = ""
 password = ""
 server = ""
@@ -218,6 +219,7 @@ disabled_sites = []
 ```
 
 
+- `enabled`: Master toggle for email ingest. Defaults to `true`. When set to `false`, the EmailWatcher stops fetching emails and parks — the app still runs (web dashboard, library poller, etc.) — and resumes automatically when the toggle is set back to `true`. Hot-reloadable: no restart required.
 - `email`: The email authentication field. Different email providers have different requirements:
   - **Username only** (e.g., `username`): Required by some providers like Gmail
   - **Full email address** (e.g., `username@domain.com`): Required by some providers like mailbox.org

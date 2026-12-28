@@ -143,6 +143,7 @@ class TestConfigStoreBasics(unittest.TestCase):
 class TestConfigStoreInitFromConfig(unittest.TestCase):
     def _make_config(self):
         cfg = MagicMock()
+        cfg.email.enabled = True
         cfg.email.sleep_time = 90
         cfg.email.disabled_sites = ["ffnet"]
         cfg.calibre.update_method = "update_always"
@@ -156,6 +157,7 @@ class TestConfigStoreInitFromConfig(unittest.TestCase):
     def test_initialize_populates_all_keys(self):
         store = ConfigStore({})
         store.initialize_from_config(self._make_config())
+        self.assertTrue(store.get("email.enabled"))
         self.assertEqual(store.get("email.sleep_time"), 90)
         self.assertEqual(store.get("email.disabled_sites"), ["ffnet"])
         self.assertEqual(store.get("calibre.update_method"), "update_always")
@@ -207,6 +209,14 @@ class TestReloadBehaviorClassification(unittest.TestCase):
         )
         self.assertEqual(
             ConfigStore.get_reload_behavior("calibre", "path"),
+            ReloadBehavior.HOT,
+        )
+
+    def test_email_enabled_is_hot_reloadable(self):
+        # The watcher checks email.enabled every loop iteration and parks
+        # while disabled, so toggling it applies immediately (like the poller)
+        self.assertEqual(
+            ConfigStore.get_reload_behavior("email", "enabled"),
             ReloadBehavior.HOT,
         )
 

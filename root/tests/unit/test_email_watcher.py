@@ -13,6 +13,7 @@ from queue import Empty, Queue
 
 
 from config.store import ConfigStore
+from services import email_client
 from services.email_client import EmailInfo
 from services.email_watcher import email_watcher
 from models.active_urls import ActiveUrlsDict
@@ -771,6 +772,34 @@ class TestMakeFffGetConfiguration(unittest.TestCase):
             mock_cfg.read.assert_not_called()
 
 
+class TestIsEmailIngestEnabled(unittest.TestCase):
+    """Tests for the shared is_email_ingest_enabled helper (email_watcher + IDLE loop)."""
+
+    def test_missing_key_defaults_to_enabled(self):
+        """An empty ConfigStore (key never set) behaves as enabled."""
+        self.assertTrue(email_client.is_email_ingest_enabled(ConfigStore({})))
+
+    def test_none_store_defaults_to_enabled(self):
+        """A missing ConfigStore reference behaves as enabled."""
+        self.assertTrue(email_client.is_email_ingest_enabled(None))
+
+    def test_false_value_disables(self):
+        """email.enabled=False disables ingest."""
+        store = ConfigStore({"email.enabled": False})
+        self.assertFalse(email_client.is_email_ingest_enabled(store))
+
+    def test_true_value_enables(self):
+        """email.enabled=True enables ingest."""
+        store = ConfigStore({"email.enabled": True})
+        self.assertTrue(email_client.is_email_ingest_enabled(store))
+
+    def test_non_bool_value_defaults_to_enabled(self):
+        """Non-bool values (corrupt store entry) fall back to enabled."""
+        store = ConfigStore({})
+        store.update("email.enabled", "yes")
+        self.assertTrue(email_client.is_email_ingest_enabled(store))
+
+
 class TestEmailWatcher(unittest.TestCase):
     """Test the email_watcher main loop function."""
 
@@ -1153,6 +1182,168 @@ class TestEmailWatcher(unittest.TestCase):
             trigger="manual",
         )
 
+    # ------------------------------------------------------------------
+    # Hot-reloadable email.enabled toggle (issue #208)
+    # ------------------------------------------------------------------
+
+    def test_email_watcher_parks_when_email_ingest_disabled(self):
+        """When email.enabled is False the watcher never polls the mailbox,
+        but it must stay alive: a dead thread trips the supervisor watchdog."""
+        store = ConfigStore({"email.enabled": False})
+        mock_shutdown = MagicMock(spec=threading.Event)
+        mock_shutdown.is_set.return_value = False
+        wait_calls = []
+
+        def fake_wait(timeout=None):
+            wait_calls.append(timeout)
+            return len(wait_calls) >= 3
+
+        mock_shutdown.wait.side_effect = fake_wait
+        mock_recorder = MagicMock()
+        # Current (unfixed) behavior crashes through the check phase; the
+        # parked watcher must never reach get_urls at all.
+        self.mock_email_info.get_urls.side_effect = KeyboardInterrupt()
+
+        try:
+            email_watcher(
+                self.mock_email_info,
+                self.mock_notification_info,
+                self.ingress_queue,
+                self.mock_url_parsers,
+                {},
+                False,
+                mock_shutdown,
+                mock_recorder,
+                store,
+                self.check_emails_event,
+            )
+        except KeyboardInterrupt:
+            pass
+
+        self.mock_email_info.get_urls.assert_not_called()
+        mock_recorder.record_email_check.assert_not_called()
+        self.assertEqual(len(wait_calls), 3)
+        self.assertTrue(all(t and t > 0 for t in wait_calls))
+
+    def test_email_watcher_parked_watcher_discards_pending_manual_check(self):
+        """A manual check request that arrives while disabled is discarded,
+        not processed and mislabeled on the next enabled cycle."""
+        store = ConfigStore({"email.enabled": False})
+        check_emails_event = threading.Event()
+        check_emails_event.set()
+        mock_shutdown = MagicMock(spec=threading.Event)
+        mock_shutdown.is_set.return_value = False
+
+        def fake_wait(timeout=None):
+            return True
+
+        mock_shutdown.wait.side_effect = fake_wait
+        mock_recorder = MagicMock()
+        self.mock_email_info.get_urls.side_effect = KeyboardInterrupt()
+
+        with patch("services.email_watcher.ff_logging.log") as mock_log:
+            try:
+                email_watcher(
+                    self.mock_email_info,
+                    self.mock_notification_info,
+                    self.ingress_queue,
+                    self.mock_url_parsers,
+                    {},
+                    False,
+                    mock_shutdown,
+                    mock_recorder,
+                    store,
+                    check_emails_event,
+                )
+            except KeyboardInterrupt:
+                pass
+
+        self.assertFalse(check_emails_event.is_set())
+        mock_recorder.record_email_check.assert_not_called()
+        messages = [str(call.args[0]) for call in mock_log.call_args_list]
+        self.assertFalse(any("manual email check" in m for m in messages))
+        self.assertTrue(any("disabled" in m for m in messages))
+
+    def test_email_watcher_resumes_when_email_ingest_reenabled(self):
+        """Flipping email.enabled back to True resumes checking without a restart."""
+        store = ConfigStore({"email.enabled": False})
+        mock_shutdown = MagicMock(spec=threading.Event)
+        mock_shutdown.is_set.return_value = False
+        wait_calls = []
+
+        def fake_wait(timeout=None):
+            wait_calls.append(timeout)
+            if len(wait_calls) == 1:
+                store.update("email.enabled", True)  # hot re-enable while parked
+            return len(wait_calls) >= 2
+
+        mock_shutdown.wait.side_effect = fake_wait
+        self.mock_email_info.get_urls.side_effect = [[], KeyboardInterrupt()]
+        mock_recorder = MagicMock()
+
+        try:
+            email_watcher(
+                self.mock_email_info,
+                self.mock_notification_info,
+                self.ingress_queue,
+                self.mock_url_parsers,
+                {},
+                False,
+                mock_shutdown,
+                mock_recorder,
+                store,
+                self.check_emails_event,
+            )
+        except KeyboardInterrupt:
+            pass
+
+        # The watcher parked once (while disabled), then ran exactly one check
+        # cycle after re-enabling — the KI terminator call performs no check.
+        self.assertEqual(len(wait_calls), 1)
+        self.mock_email_info.get_urls.assert_called()
+        mock_recorder.record_email_check.assert_called_once()
+
+    def test_email_watcher_poll_wait_breaks_when_disabled_mid_sleep(self):
+        """A long sleep_time poll wait must not delay parking: the wait loop
+        re-checks the toggle every second and drops to the parked state."""
+        store = ConfigStore({"email.enabled": True})
+        self.mock_email_info.sleep_time = 42
+        mock_shutdown = MagicMock(spec=threading.Event)
+        mock_shutdown.is_set.return_value = False
+        wait_calls = []
+
+        def fake_wait(timeout=None):
+            wait_calls.append(timeout)
+            if len(wait_calls) == 1:
+                store.update("email.enabled", False)  # disable during the sleep
+            return any(t >= 2 for t in wait_calls)  # stop once parked
+
+        mock_shutdown.wait.side_effect = fake_wait
+        self.mock_email_info.get_urls.side_effect = [[], KeyboardInterrupt()]
+        mock_recorder = MagicMock()
+
+        try:
+            email_watcher(
+                self.mock_email_info,
+                self.mock_notification_info,
+                self.ingress_queue,
+                self.mock_url_parsers,
+                {},
+                False,
+                mock_shutdown,
+                mock_recorder,
+                store,
+                self.check_emails_event,
+            )
+        except KeyboardInterrupt:
+            pass
+
+        # One 1s poll-wait slice, then one park wait — no further slices.
+        self.assertEqual(len(wait_calls), 2)
+        self.assertLess(wait_calls[0], wait_calls[1])
+        self.mock_email_info.get_urls.assert_called_once()
+        mock_recorder.record_email_check.assert_called_once()
+
 
 class TestEmailInfoIdleWait(unittest.TestCase):
     """Tests for EmailInfo._idle_wait_for_notification (IMAP IDLE mode)."""
@@ -1260,6 +1451,42 @@ class TestEmailInfoIdleWait(unittest.TestCase):
         )
 
         self.assertFalse(result)
+        mock_conn.idle_done.assert_called_once()
+
+    @patch("imapclient.IMAPClient")
+    def test_leaves_idle_when_ingest_disabled_during_idle_wait(self, mock_cls):
+        """Disabling email ingest mid-IDLE must leave IDLE within the 2s poll
+        loop and return to the loop top (where the watcher parks), instead of
+        waiting indefinitely for a mail notification."""
+        store = ConfigStore({"email.enabled": True})
+        email_config = EmailConfig(
+            email="testuser",
+            password="test_password",
+            server="imap.example.com",
+            mailbox="INBOX",
+            imap_idle=True,
+        )
+        with patch("services.email_client.geturls.GetURLs"):
+            email_info = EmailInfo(email_config, config_store=store)
+
+        mock_conn = mock_cls.return_value.__enter__.return_value
+        mock_conn.search.return_value = []
+
+        def idle_check_side_effect(timeout):
+            store.update("email.enabled", False)  # disable while IDLE
+            if mock_conn.idle_check.call_count >= 2:
+                # Unfixed code keeps looping IDLE; raise to stop the test.
+                raise RuntimeError("idle_check called too many times")
+            return []
+
+        mock_conn.idle_check.side_effect = idle_check_side_effect
+
+        result = email_info._idle_wait_for_notification(
+            threading.Event(), threading.Event()
+        )
+
+        self.assertTrue(result)
+        self.assertEqual(mock_conn.idle_check.call_count, 1)
         mock_conn.idle_done.assert_called_once()
 
     @patch("services.email_client.ff_logging.log_failure")

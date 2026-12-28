@@ -73,6 +73,8 @@ const SECTION_META: Record<string, { label: string; description: string; testabl
 
 const FIELD_DESCRIPTIONS: Record<string, Record<string, string>> = {
     email: {
+        enabled:
+            'Master toggle for email ingest. When disabled, the EmailWatcher stops checking the mailbox and parks until re-enabled (applies immediately, no restart).',
         email: 'IMAP account username or email address used to receive story update notifications.',
         password: 'IMAP password or app-specific password (stored encrypted/masked).',
         server: 'IMAP server hostname (e.g., imap.gmail.com or mail.example.com).',

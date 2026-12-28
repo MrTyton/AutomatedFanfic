@@ -7,6 +7,10 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 class EmailConfig(BaseModel):
     """Configuration model for email monitoring and authentication."""
 
+    enabled: bool = Field(
+        default=True,
+        description="Master toggle for email ingest (disables the EmailWatcher thread)",
+    )
     email: str = Field(
         default="", description="Email authentication (username or full email address)"
     )

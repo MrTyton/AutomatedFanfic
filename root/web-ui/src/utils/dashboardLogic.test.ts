@@ -1008,6 +1008,7 @@ test('updateStartupTracker enforces AND condition across all expected subsystems
         webReady: false,
         emailExpected: false,
         emailReady: false,
+        emailDisabled: false,
     }
 
     // 1. Initial config dump logs expectations
@@ -1028,6 +1029,50 @@ test('updateStartupTracker enforces AND condition across all expected subsystems
     // 4. EmailWatcher finishes - now ALL expected systems are ready (AND satisfied!)
     assert.equal(updateStartupTracker(tracker, 'EmailWatcher: entered IMAP IDLE mode'), true)
     assert.equal(tracker.emailReady, true)
+})
+
+test('updateStartupTracker treats disabled email ingest as not expected', () => {
+    const tracker = {
+        coreReady: false,
+        webExpected: false,
+        webReady: false,
+        emailExpected: false,
+        emailReady: false,
+        emailDisabled: false,
+    }
+
+    // 1. Startup logs that email ingest is disabled
+    assert.equal(updateStartupTracker(tracker, 'Email Ingest: Disabled'), false)
+    assert.equal(tracker.emailDisabled, true)
+
+    // 2. The email account line no longer marks email as expected
+    assert.equal(updateStartupTracker(tracker, 'Email account: user@example.com'), false)
+    assert.equal(tracker.emailExpected, false)
+
+    // 3. Web dashboard announces itself; core becomes ready but web is not yet ready
+    assert.equal(updateStartupTracker(tracker, 'Web dashboard enabled on 0.0.0.0:8080'), false)
+    assert.equal(tracker.webExpected, true)
+
+    assert.equal(updateStartupTracker(tracker, 'Processes running. Press Ctrl+C to stop gracefully.'), false)
+    assert.equal(tracker.coreReady, true)
+
+    // 4. WebServer ready - email is not expected, so startup completes without EmailWatcher
+    assert.equal(updateStartupTracker(tracker, 'WebServer: History database connection established'), true)
+
+    // 5. Reverse order: a disabled marker arriving after the account line cancels the expectation
+    const lateTracker = {
+        coreReady: false,
+        webExpected: false,
+        webReady: false,
+        emailExpected: false,
+        emailReady: false,
+        emailDisabled: false,
+    }
+    updateStartupTracker(lateTracker, 'Email account: user@example.com')
+    assert.equal(lateTracker.emailExpected, true)
+    updateStartupTracker(lateTracker, 'Email Ingest: Disabled')
+    assert.equal(lateTracker.emailDisabled, true)
+    assert.equal(lateTracker.emailExpected, false)
 })
 
 test('buildLogAttemptBlocks gathers retry wait logs and ingestion logs into story attempt blocks rather than system activity blocks', () => {

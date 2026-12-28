@@ -682,6 +682,25 @@ path = ""
         )
         self.assertFalse(incomplete_config.is_configured())
 
+    def test_email_config_enabled_defaults_to_true(self):
+        """Test EmailConfig.enabled defaults to True so email ingest stays on."""
+        email_config = EmailConfig(
+            email="test@example.com", password="password", server="imap.gmail.com"
+        )
+        self.assertTrue(email_config.enabled)
+
+    def test_email_config_enabled_can_be_disabled(self):
+        """Test EmailConfig.enabled=False is parsed from config data."""
+        email_config = EmailConfig.model_validate(
+            {
+                "email": "test@example.com",
+                "password": "password",
+                "server": "imap.gmail.com",
+                "enabled": False,
+            }
+        )
+        self.assertFalse(email_config.enabled)
+
     def test_calibre_config_is_configured_method(self):
         """Test CalibreConfig.is_configured() method."""
         # With path

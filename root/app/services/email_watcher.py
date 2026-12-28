@@ -10,7 +10,10 @@ from models.active_urls import ActiveUrlsDict
 from models.queue_types import CheckEmailsEvent, IngressQueue, ShutdownEvent
 from notifications import notification_wrapper
 from parsers import regex_parsing
-from services.email_client import EmailInfo
+from services.email_client import EmailInfo, is_email_ingest_enabled
+
+# How long the watcher waits between re-checks of email.enabled while parked.
+_DISABLED_RECHECK_SECONDS = 5.0
 
 
 def email_watcher(
@@ -29,11 +32,32 @@ def email_watcher(
     ff_logging.set_verbose(verbose)
     ff_logging.set_thread_color("\033[93m")  # Yellow
     is_manual = False
+    ingest_disabled_logged = False
 
     while True:
         if shutdown_event.is_set():
             ff_logging.log_debug("EmailWatcher received shutdown signal")
             break
+
+        # Hot-reloadable toggle: park (stay alive) while email ingest is off.
+        # Exiting the thread instead would trip the supervisor's thread-death
+        # watchdog and take the whole supervisor down.
+        if not is_email_ingest_enabled(config_store):
+            if check_emails_event.is_set():
+                check_emails_event.clear()
+            if not ingest_disabled_logged:
+                ff_logging.log(
+                    "EmailWatcher: email ingest is disabled - "
+                    "parked until email.enabled is set back to true"
+                )
+                ingest_disabled_logged = True
+            if shutdown_event.wait(timeout=_DISABLED_RECHECK_SECONDS):
+                break
+            continue
+
+        if ingest_disabled_logged:
+            ff_logging.log("EmailWatcher: email ingest re-enabled - resuming checks")
+            ingest_disabled_logged = False
 
         if check_emails_event.is_set():
             check_emails_event.clear()
@@ -115,6 +139,8 @@ def email_watcher(
             while not shutdown_event.is_set():
                 if check_emails_event.is_set():
                     break
+                if not is_email_ingest_enabled(config_store):
+                    break  # loop top parks the watcher promptly
                 elapsed = time.monotonic() - start_wait
                 remaining = email_info.sleep_time - elapsed
                 if remaining <= 0:

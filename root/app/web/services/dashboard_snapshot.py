@@ -181,12 +181,21 @@ async def build_snapshot(state: WebState) -> dict[str, object]:
             calibre_server_url = c_path
     snapshot["calibre_server_url"] = calibre_server_url
 
+    # Email ingest toggle: config first, ConfigStore overrides when present
+    email_ingest_enabled = True
+    if state.config is not None and getattr(state.config, "email", None) is not None:
+        email_ingest_enabled = bool(getattr(state.config.email, "enabled", True))
+    if state.config_store is not None:
+        raw_email_enabled = state.config_store.get("email.enabled")
+        if isinstance(raw_email_enabled, bool):
+            email_ingest_enabled = raw_email_enabled
+
     daemon_processes = (
         dict(snapshot["processes"])
         if snapshot["processes"]
         else {
             "Coordinator": "paused" if is_coord_paused else "running",
-            "EmailWatcher": "running",
+            "EmailWatcher": "running" if email_ingest_enabled else "disabled",
             "FFWaiter": "running",
             "WorkerPool": "running",
             "WebServer": "running",

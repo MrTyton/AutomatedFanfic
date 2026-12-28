@@ -7,6 +7,11 @@
 # Configuration for email monitoring and authentication
 # ============================================================================
 [email]
+# Master toggle for email ingest (default: true)
+# When false, the EmailWatcher stops polling the mailbox and parks until the
+# toggle is set back to true. Hot-reloadable - no restart required.
+enabled = true
+
 # Email authentication field (username only or full email address depending on provider)
 email = ""
 

@@ -476,6 +476,39 @@ class TestFanficDownloadMain(unittest.TestCase):
                 )
             )
 
+    def test_log_configuration_details_reports_email_ingest_status(self):
+        """Test log_configuration_details reports Email Ingest Enabled/Disabled."""
+        args = argparse.Namespace(config="test_config.toml")
+        mock_config = MagicMock()
+        mock_config.email.email = "user@test.com"
+        mock_config.email.server = "imap.test.com"
+        mock_config.email.mailbox = "INBOX"
+        mock_config.email.sleep_time = 30
+        mock_config.email.disabled_sites = []
+        mock_config.calibre.path = "/test/library"
+        mock_config.calibre.default_ini = None
+        mock_config.calibre.personal_ini = "/test/personal.ini"
+        mock_config.calibre.update_method = "update"
+        mock_config.calibre.metadata_preservation_mode = "remove_add"
+        mock_config.pushbullet.enabled = False
+        mock_config.apprise.urls = []
+
+        mock_config.email.enabled = True
+        with patch("fanficdownload.ff_logging.log") as mock_log:
+            bootstrap.log_configuration_details(mock_config, args, version="6.16.2")
+            logged_messages = [call.args[0] for call in mock_log.call_args_list]
+            self.assertTrue(
+                any("Email Ingest: Enabled" in msg for msg in logged_messages)
+            )
+
+        mock_config.email.enabled = False
+        with patch("fanficdownload.ff_logging.log") as mock_log:
+            bootstrap.log_configuration_details(mock_config, args, version="6.16.2")
+            logged_messages = [call.args[0] for call in mock_log.call_args_list]
+            self.assertTrue(
+                any("Email Ingest: Disabled" in msg for msg in logged_messages)
+            )
+
     @patch("services.bootstrap.ConfigStore")
     @patch("services.bootstrap.HistoryWriter")
     @patch("services.bootstrap.HistoryRecorder")
