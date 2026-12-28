@@ -27,6 +27,8 @@ class ReloadBehavior(str, Enum):
 # Exhaustive map of dotted field keys → reload behaviour
 FIELD_RELOAD_MAP: dict[str, ReloadBehavior] = {
     # ── Hot-reloadable ──────────────────────────────────────────
+    # Email master toggle — email_watcher checks it every iteration and parks while off
+    "email.enabled": ReloadBehavior.HOT,
     # Polling / retry behaviour
     "email.sleep_time": ReloadBehavior.HOT,
     "email.disabled_sites": ReloadBehavior.HOT,
@@ -88,6 +90,7 @@ class ConfigStore:
 
     def initialize_from_config(self, config: AppConfig) -> None:
         """Populate the store from an AppConfig object."""
+        self._store["email.enabled"] = config.email.enabled
         self._store["email.sleep_time"] = config.email.sleep_time
         self._store["email.disabled_sites"] = list(config.email.disabled_sites)
         self._store["email.email"] = config.email.email

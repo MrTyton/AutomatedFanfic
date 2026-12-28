@@ -39,6 +39,7 @@ class TestSupervisor(unittest.TestCase):
         """Test that run_supervisor starts the expected threads."""
         self.shutdown_event.is_set.side_effect = [False, True, True, True, True]
         self.ipc.verbose = True
+        self.mock_config_store.get.return_value = True
 
         supervisor.run_supervisor(
             self.ipc,
@@ -65,6 +66,33 @@ class TestSupervisor(unittest.TestCase):
             config_store=self.mock_config_store,
             is_web_server=False,
         )
+
+    @patch("services.supervisor.ff_logging")
+    @patch("threading.Thread")
+    @patch("services.supervisor.time.sleep")
+    @patch("services.supervisor.signal.signal")
+    def test_run_supervisor_starts_email_watcher_even_when_email_ingest_disabled(
+        self, mock_signal, mock_sleep, mock_thread, mock_logging
+    ):
+        """The EmailWatcher thread is always created; it parks itself at runtime
+        when email.enabled is False (hot-reloadable, like the library poller)."""
+        self.shutdown_event.is_set.side_effect = [False, True, True, True, True]
+        self.mock_config_store.get.return_value = False
+
+        supervisor.run_supervisor(
+            self.ipc,
+            self.email_info,
+            self.notification_info,
+            self.url_parsers,
+        )
+
+        self.assertEqual(mock_thread.call_count, 4)
+
+        targets = [call_args[1]["target"] for call_args in mock_thread.call_args_list]
+        self.assertTrue(any("email_watcher" in str(t) for t in targets))
+        self.assertTrue(any("wait_processor" in str(t) for t in targets))
+        self.assertTrue(any("start_coordinator" in str(t) for t in targets))
+        self.assertTrue(any("run_library_poller" in str(t) for t in targets))
 
     @patch("services.supervisor.ff_logging")
     @patch("threading.Thread")

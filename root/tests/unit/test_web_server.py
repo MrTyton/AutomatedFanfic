@@ -395,6 +395,34 @@ class TestControlRoutes(unittest.TestCase):
         self.assertFalse(resp.json()["ok"])
         self.assertIn("not configured", resp.json()["message"])
 
+    def test_check_emails_now_when_email_ingest_disabled(self):
+        """POST /api/controls/check-emails fails fast when email ingest is disabled."""
+        self.state.config_store = ConfigStore({"email.enabled": False})
+        event = threading.Event()
+        self.state.check_emails_event = event
+
+        resp = self.client.post("/api/controls/check-emails")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertFalse(data["ok"])
+        self.assertIn("disabled", data["message"].lower())
+        self.assertFalse(event.is_set())
+
+    def test_check_emails_now_when_email_ingest_enabled(self):
+        """POST /api/controls/check-emails succeeds when email ingest is enabled."""
+        self.state.config_store = ConfigStore({"email.enabled": True})
+        event = threading.Event()
+        self.state.check_emails_event = event
+
+        with patch(
+            "web.services.queue_controller.invalidate_history_cache"
+        ) as mock_inv:
+            resp = self.client.post("/api/controls/check-emails")
+            self.assertEqual(resp.status_code, 200)
+            self.assertTrue(resp.json()["ok"])
+            self.assertTrue(event.is_set())
+            mock_inv.assert_called_once()
+
     @patch("web.services.queue_controller.calibre_factory.create_calibre_client")
     @patch("calibre_integration.calibre_info.CalibreInfo")
     def test_remove_from_calibre_if_possible_uses_config_and_config_store(

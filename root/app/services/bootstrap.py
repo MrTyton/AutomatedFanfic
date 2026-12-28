@@ -63,6 +63,8 @@ def log_configuration_details(
 
     ff_logging.log("--- Configuration Details ---")
     try:
+        email_ingest_status = "Enabled" if config.email.enabled else "Disabled"
+        ff_logging.log(f"  Email Ingest: {email_ingest_status}")
         ff_logging.log(f"  Email Account: {config.email.email or 'Not Specified'}")
         ff_logging.log(f"  Email Server: {config.email.server or 'Not Specified'}")
         ff_logging.log(f"  Email Mailbox: {config.email.mailbox}")

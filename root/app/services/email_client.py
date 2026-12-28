@@ -31,6 +31,18 @@ def set_timeout(timeout_duration):
         socket.setdefaulttimeout(old_timeout)
 
 
+def is_email_ingest_enabled(config_store: ConfigStore | None) -> bool:
+    """Return whether email ingest is enabled per the live ConfigStore value.
+
+    Defaults to True when the store, the key, or the value type is missing or
+    unexpected, so configurations that never set the toggle behave as before.
+    """
+    if config_store is None:
+        return True
+    raw = config_store.get("email.enabled")
+    return raw if isinstance(raw, bool) else True
+
+
 class _GetUrlsLogCaptureHandler(logging.Handler):
     """Capture ERROR logs and Royal Road click-through diagnostics from fanficfare.geturls."""
 
@@ -350,6 +362,13 @@ class EmailInfo:
                     if check_emails_event.is_set():
                         ff_logging.log_debug(
                             "EmailWatcher: manual email check triggered during IMAP IDLE"
+                        )
+                        client.idle_done()
+                        return True
+
+                    if not is_email_ingest_enabled(self.config_store):
+                        ff_logging.log_debug(
+                            "EmailWatcher: email ingest disabled during IDLE - leaving IDLE"
                         )
                         client.idle_done()
                         return True

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
 
+from config.store import ConfigStore
 from models.active_urls import ActiveUrlsDict
 from models.fanfic_info import FanficInfo
 from models.queue_types import IngressQueue, WaitingQueue, WorkerQueues
@@ -213,6 +214,33 @@ class TestNewControlsRoutes(unittest.TestCase):
 
         resp = self.client.post(
             "/api/controls/restart-daemon", json={"name": "Coordinator"}
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertTrue(data["ok"])
+        self.assertTrue(sup_event.is_set())
+
+    def test_restart_daemon_emailwatcher_when_email_ingest_disabled(self) -> None:
+        self.state.config_store = ConfigStore({"email.enabled": False})
+        sup_event = threading.Event()
+        setattr(self.state, "supervisor_restart_event", sup_event)
+
+        resp = self.client.post(
+            "/api/controls/restart-daemon", json={"name": "EmailWatcher"}
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertFalse(data["ok"])
+        self.assertIn("disabled", data["message"].lower())
+        self.assertFalse(sup_event.is_set())
+
+    def test_restart_daemon_emailwatcher_when_email_ingest_enabled(self) -> None:
+        self.state.config_store = ConfigStore({"email.enabled": True})
+        sup_event = threading.Event()
+        setattr(self.state, "supervisor_restart_event", sup_event)
+
+        resp = self.client.post(
+            "/api/controls/restart-daemon", json={"name": "EmailWatcher"}
         )
         self.assertEqual(resp.status_code, 200)
         data = resp.json()

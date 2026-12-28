@@ -102,7 +102,8 @@ def run_supervisor(
     try:
         ff_logging.log("Supervisor: Starting helper services...")
 
-        # 1. Email Watcher Thread
+        # 1. Email Watcher Thread (parks itself at runtime while email ingest
+        # is disabled, so email.enabled is hot-reloadable)
         email_thread = threading.Thread(
             target=email_watcher,
             args=(

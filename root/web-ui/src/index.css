@@ -234,6 +234,10 @@ nav.sidebar a.nav-link.active {
     background: var(--error);
 }
 
+.daemon-dot.disabled {
+    background: var(--text-muted);
+}
+
 .connection-status {
     display: flex;
     align-items: center;
@@ -568,6 +572,12 @@ tbody tr:hover {
     background: rgba(6, 182, 212, 0.14);
     color: #67e8f9;
     border: 1px solid rgba(6, 182, 212, 0.28);
+}
+
+.badge-neutral {
+    background: rgba(148, 163, 184, 0.14);
+    color: #94a3b8;
+    border: 1px solid rgba(148, 163, 184, 0.28);
 }
 
 /* Site Label — clean unboxed or subtle dot + text to avoid looking like status alert pills */

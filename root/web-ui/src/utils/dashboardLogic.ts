@@ -487,6 +487,7 @@ export interface StartupReadinessTracker {
     webReady: boolean
     emailExpected: boolean
     emailReady: boolean
+    emailDisabled: boolean
 }
 
 export function updateStartupTracker(tracker: StartupReadinessTracker, msg: string): boolean {
@@ -494,7 +495,17 @@ export function updateStartupTracker(tracker: StartupReadinessTracker, msg: stri
     if (lower.includes('web dashboard enabled on') || lower.includes('web dashboard: enabled')) {
         tracker.webExpected = true
     }
-    if (lower.includes('email account:') && !lower.includes('not configured') && !lower.includes('disabled') && !lower.includes('none')) {
+    if (lower.includes('email ingest') && lower.includes('disabled')) {
+        tracker.emailDisabled = true
+        tracker.emailExpected = false
+    }
+    if (
+        !tracker.emailDisabled &&
+        lower.includes('email account:') &&
+        !lower.includes('not configured') &&
+        !lower.includes('disabled') &&
+        !lower.includes('none')
+    ) {
         tracker.emailExpected = true
     }
     if (lower.includes('all processes started') || lower.includes('processes running. press ctrl+c')) {
@@ -702,6 +713,7 @@ export function buildLogAttemptBlocks(
         webReady: false,
         emailExpected: false,
         emailReady: false,
+        emailDisabled: false,
     }
 
     for (const entry of chronological) {
@@ -1000,6 +1012,7 @@ export function buildLogAttemptBlocks(
                         webReady: false,
                         emailExpected: false,
                         emailReady: false,
+                        emailDisabled: false,
                     }
                 }
             }
@@ -1054,6 +1067,7 @@ export function buildLogAttemptBlocks(
                         webReady: false,
                         emailExpected: false,
                         emailReady: false,
+                        emailDisabled: false,
                     }
                     for (const initLine of initialLines) {
                         updateStartupTracker(startupTracker, initLine.message)

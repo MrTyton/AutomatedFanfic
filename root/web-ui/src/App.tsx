@@ -74,7 +74,9 @@ export default function App() {
     const daemonDetails = data?.daemon_details || {}
     const coordinatorPaused = !!data?.coordinator_paused
     const processEntries = Object.entries(processes)
-    const allDaemonsRunning = processEntries.every(([, st]) => st === 'running' || st === 'paused')
+    const allDaemonsRunning = processEntries.every(
+        ([, st]) => st === 'running' || st === 'paused' || st === 'disabled'
+    )
 
     const navLinks = [
         { path: '/', label: 'Dashboard', icon: LayoutDashboard, badge: inFlightTotal > 0 ? inFlightTotal : undefined },
@@ -324,6 +326,7 @@ export default function App() {
                                 const detail = daemonDetails[name]
                                 const isPaused = status === 'paused'
                                 const isUp = status === 'running'
+                                const isDisabled = status === 'disabled'
                                 return (
                                     <div
                                         key={name}
@@ -342,13 +345,13 @@ export default function App() {
                                         <div style={{ minWidth: 0, flex: '1 1 240px' }}>
                                             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                                                 <span
-                                                    className={`daemon-dot ${isUp ? 'running' : 'stopped'}`}
+                                                    className={`daemon-dot ${isUp ? 'running' : isDisabled ? 'disabled' : 'stopped'}`}
                                                     style={isPaused ? { background: 'var(--warning)', boxShadow: '0 0 6px var(--warning)' } : undefined}
                                                 />
                                                 <span style={{ fontWeight: 700, fontFamily: 'var(--font-mono)', fontSize: '0.88rem' }}>
                                                     {name}
                                                 </span>
-                                                <span className={`badge ${isPaused ? 'badge-warning' : isUp ? 'badge-success' : 'badge-error'}`}>
+                                                <span className={`badge ${isPaused ? 'badge-warning' : isUp ? 'badge-success' : isDisabled ? 'badge-neutral' : 'badge-error'}`}>
                                                     {status}
                                                 </span>
                                                 {detail && (
