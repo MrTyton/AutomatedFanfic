@@ -41,7 +41,7 @@ python-dateutil==4.0.0
 pyparsing==3.3.4
 
 # Web server and API
-fastapi==0.168.4
+fastapi==0.168.5
 uvicorn[standard]==0.58.0
 websockets==17.4
 httpx>=0.29.0
