@@ -195,6 +195,8 @@ export interface ActiveDownload {
     title?: string
     source?: DownloadSource
     started_at?: string
+    progress?: number
+    progress_detail?: string
 }
 
 export interface WaitingDownload {
