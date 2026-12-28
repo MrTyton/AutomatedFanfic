@@ -43,12 +43,12 @@ def test_update_python_version_updates_version_py(tmp_path):
 def test_workflow_and_action_version_files_reference_version_py():
     repo_root = Path(__file__).resolve().parents[3]
     bump_action = repo_root / ".github" / "actions" / "bump-version" / "action.yml"
-    process_dependabot = (
-        repo_root / ".github" / "workflows" / "process-dependabot-pr.yml"
+    bundle_dependabot = (
+        repo_root / ".github" / "workflows" / "bundle-dependabot-prs.yml"
     )
     update_deps = repo_root / ".github" / "workflows" / "update-dependencies.yml"
 
-    for path in (bump_action, process_dependabot, update_deps):
+    for path in (bump_action, bundle_dependabot, update_deps):
         text = path.read_text(encoding="utf-8")
         assert (
             "fanficdownload.py" not in text
