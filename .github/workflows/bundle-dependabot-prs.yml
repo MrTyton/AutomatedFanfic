@@ -1,0 +1,185 @@
+name: Bundle Dependabot PRs
+
+on:
+  workflow_call:
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  actions: write
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    env:
+      GH_REPO: "${{ github.repository }}"
+
+    steps:
+      - name: Setup GitHub CLI
+        run: gh --version
+
+      - name: Discover open Dependabot PRs and classify CI status
+        id: discover
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COPILOT_TOKEN: ${{ secrets.COPILOT_TRIGGER_PAT }}
+        run: |
+          # 1. Resume check: an open bundle PR means a previous run is mid-flight.
+          BUNDLE_PR_NUMBER=$(gh pr list --state open --search "is:pr is:open head:chore/dependabot-bundle" --json number --jq '.[0].number // empty')
+          if [ -n "$BUNDLE_PR_NUMBER" ]; then
+            echo "bundle_pr_exists=true" >> "$GITHUB_OUTPUT"
+            echo "bundle_pr_number=$BUNDLE_PR_NUMBER" >> "$GITHUB_OUTPUT"
+          else
+            echo "bundle_pr_exists=false" >> "$GITHUB_OUTPUT"
+            echo "bundle_pr_number=" >> "$GITHUB_OUTPUT"
+          fi
+
+          # 2. Open Dependabot PRs, oldest first (oldest merged into the bundle
+          # first so that, on same-line conflicts, newer branches win via -X theirs).
+          PRS_JSON=$(gh pr list --state open --search "is:pr is:open author:app/dependabot" \
+            --json number,createdAt,title,body,headRefName,headRefOid,commits,files \
+            --jq 'sort_by(.createdAt)')
+          PR_COUNT=$(echo "$PRS_JSON" | jq 'length')
+
+          if [ "$PR_COUNT" -eq 0 ] && [ -z "$BUNDLE_PR_NUMBER" ]; then
+            echo "has_work=false" >> "$GITHUB_OUTPUT"
+            echo "included_prs_json=[]" >> "$GITHUB_OUTPUT"
+            echo "security=false" >> "$GITHUB_OUTPUT"
+            echo "Nothing to bundle: no open Dependabot PRs and no open bundle PR."
+            exit 0
+          fi
+          echo "has_work=true" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$BUNDLE_PR_NUMBER" ]; then
+            echo "Resuming open bundle PR #$BUNDLE_PR_NUMBER; skipping per-PR classification."
+            echo "included_prs_json=[]" >> "$GITHUB_OUTPUT"
+            echo "security=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          INCLUDED_JSON="[]"
+          SECURITY=false
+
+          for ((i = 0; i < PR_COUNT; i++)); do
+            PR_JSON=$(echo "$PRS_JSON" | jq ".[$i]")
+            PR_NUMBER=$(echo "$PR_JSON" | jq -r '.number')
+            PR_TITLE=$(echo "$PR_JSON" | jq -r '.title')
+            PR_BODY=$(echo "$PR_JSON" | jq -r '.body // ""')
+            HEAD_REF=$(echo "$PR_JSON" | jq -r '.headRefName')
+            HEAD_SHA=$(echo "$PR_JSON" | jq -r '.headRefOid')
+            echo "Processing PR #$PR_NUMBER: $PR_TITLE"
+
+            # Find the latest non-version-bump commit SHA to check CI against
+            # (GITHUB_TOKEN version-bump pushes do not trigger pull_request CI runs).
+            CHECK_SHA=$(echo "$PR_JSON" | jq -r '[.commits[] | select(.messageHeadline | startswith("chore: bump version to ") | not)] | last | .oid // empty')
+            if [ -z "$CHECK_SHA" ]; then
+              CHECK_SHA="$HEAD_SHA"
+            fi
+
+            # Whether Python application CI is expected based on changed files.
+            CI_FILES=$(echo "$PR_JSON" | jq -r '.files[].path' | grep -E '^([^/]+\.py|root/.*\.py|root/config\.default/.*|root/web-ui/.*|requirements\.txt|requirements-dev\.txt|pyproject\.toml|pyrightconfig\.json|release-versions/.*|\.github/workflows/python-app\.yml)$' || true)
+            if [ -n "$CI_FILES" ]; then
+              EXPECT_CI=true
+            else
+              EXPECT_CI=false
+            fi
+
+            # Wait for CI checks (ported from the former per-PR processing workflow).
+            CHECKS_STATUS=""
+            waited=0
+            max_wait=1800
+            startup_grace=120
+
+            while [ $waited -lt $max_wait ]; do
+              pr_state=$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json state --jq '.state')
+              if [ "$pr_state" != "OPEN" ]; then
+                echo "PR #$PR_NUMBER is no longer open (state=$pr_state); skipping."
+                CHECKS_STATUS="closed"
+                break
+              fi
+
+              runs_json=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$CHECK_SHA" --jq '[.workflow_runs[] | select(.name != "Auto-merge Dependabot PRs" and .name != "Bundle Dependabot PRs")]')
+              total_runs=$(echo "$runs_json" | jq 'length')
+
+              if [ "$total_runs" -eq 0 ]; then
+                if [ "$EXPECT_CI" = "true" ] && [ $waited -lt $startup_grace ]; then
+                  echo "Waiting for CI workflow run to register on $CHECK_SHA... (${waited}s elapsed)"
+                  sleep 15
+                  waited=$((waited + 15))
+                  continue
+                elif [ "$EXPECT_CI" = "false" ] && [ $waited -eq 0 ]; then
+                  sleep 15
+                  waited=$((waited + 15))
+                  continue
+                elif [ "$EXPECT_CI" = "true" ]; then
+                  echo "::error::Expected Python application CI to run on $CHECK_SHA, but no workflow runs registered within ${startup_grace}s."
+                  CHECKS_STATUS="failed"
+                  break
+                else
+                  echo "No CI workflows triggered for PR #$PR_NUMBER (non-CI paths only)."
+                  CHECKS_STATUS="none"
+                  break
+                fi
+              fi
+
+              latest_runs=$(echo "$runs_json" | jq 'group_by(.name) | map(max_by(.id))')
+              in_progress=$(echo "$latest_runs" | jq '[.[] | select(.status != "completed")] | length')
+
+              if [ "$in_progress" -gt 0 ]; then
+                summary=$(echo "$latest_runs" | jq -r '.[] | "\(.name): \(.status) (\(.conclusion // "pending"))"' | tr '\n' '; ')
+                echo "Checks still running for PR #$PR_NUMBER (${waited}s elapsed): $summary"
+                sleep 30
+                waited=$((waited + 30))
+                continue
+              fi
+
+              failed_runs=$(echo "$latest_runs" | jq '[.[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")] | length')
+              summary=$(echo "$latest_runs" | jq -r '.[] | "\(.name): \(.conclusion)"' | tr '\n' '; ')
+              echo "All checks completed for PR #$PR_NUMBER: $summary"
+
+              if [ "$failed_runs" -eq 0 ]; then
+                CHECKS_STATUS="passed"
+              else
+                CHECKS_STATUS="failed"
+              fi
+              break
+            done
+
+            if [ -z "$CHECKS_STATUS" ]; then
+              echo "::error::Timed out after ${max_wait}s waiting for CI checks on PR #$PR_NUMBER."
+              CHECKS_STATUS="failed"
+            fi
+
+            if [ "$CHECKS_STATUS" = "closed" ]; then
+              continue
+            fi
+
+            if [ "$CHECKS_STATUS" = "failed" ]; then
+              # Request a Copilot fix (deduped by marker comment).
+              existing_request=$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json comments --jq '.comments[].body' | grep -F "[auto-copilot-fix-requested]" || true)
+              if [ -z "$existing_request" ]; then
+                COPILOT_COMMENT="[auto-copilot-fix-requested]"$'\n\n'"🤖 **Required checks failed**"$'\n\n'"@copilot Please fix this Dependabot PR so all required checks pass."$'\n\n'"Context:"$'\n'"- Repository: ${{ github.repository }}"$'\n'"- PR: #$PR_NUMBER"$'\n'"- Trigger: Dependabot bundling automation"
+                GH_TOKEN="${COPILOT_TOKEN:-$GITHUB_TOKEN}" gh pr comment "$PR_NUMBER" --repo "$GH_REPO" --body "$COPILOT_COMMENT"
+              fi
+
+              # Tell the user why this PR is not in the current bundle (deduped).
+              existing_exclusion=$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json comments --jq '.comments[].body' | grep -F "[dependabot-bundle-excluded]" || true)
+              if [ -z "$existing_exclusion" ]; then
+                EXCLUSION_COMMENT="[dependabot-bundle-excluded]"$'\n\n'"⏸️ **Excluded from the current dependency bundle**"$'\n\n'"This PR's checks are not green, so it is being left out of the current bundle. It will be retried in a later bundle once its checks pass."
+                gh pr comment "$PR_NUMBER" --repo "$GH_REPO" --body "$EXCLUSION_COMMENT"
+              fi
+
+              echo "Excluding PR #$PR_NUMBER from the current bundle (checks_status=$CHECKS_STATUS)."
+              continue
+            fi
+
+            echo "Including PR #$PR_NUMBER in the bundle (checks_status=$CHECKS_STATUS)."
+            INCLUDED_JSON=$(echo "$INCLUDED_JSON" | jq --argjson n "$PR_NUMBER" --arg hr "$HEAD_REF" '. + [{number: $n, head_ref: $hr}]')
+            if echo "$PR_TITLE $PR_BODY" | grep -Eiq "security|vulnerability|CVE"; then
+              SECURITY=true
+            fi
+          done
+
+          echo "included_prs_json=$INCLUDED_JSON" >> "$GITHUB_OUTPUT"
+          echo "security=$SECURITY" >> "$GITHUB_OUTPUT"
