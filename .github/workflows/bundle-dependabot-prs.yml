@@ -175,7 +175,7 @@ jobs:
             fi
 
             echo "Including PR #$PR_NUMBER in the bundle (checks_status=$CHECKS_STATUS)."
-            INCLUDED_JSON=$(echo "$INCLUDED_JSON" | jq --argjson n "$PR_NUMBER" --arg hr "$HEAD_REF" '. + [{number: $n, head_ref: $hr}]')
+            INCLUDED_JSON=$(echo "$INCLUDED_JSON" | jq -c --argjson n "$PR_NUMBER" --arg hr "$HEAD_REF" '. + [{number: $n, head_ref: $hr}]')
             if echo "$PR_TITLE $PR_BODY" | grep -Eiq "security|vulnerability|CVE"; then
               SECURITY=true
             fi
@@ -273,11 +273,13 @@ jobs:
 
           [dependabot-bundle]"
 
-          gh pr create --base master --head chore/dependabot-bundle \
+          PR_URL=$(gh pr create --base master --head chore/dependabot-bundle \
             --title "chore: bundled dependency updates (${COUNT} PRs)" \
-            --body "$BODY"
+            --body "$BODY")
 
-          BUNDLE_PR_NUMBER=$(gh pr view chore/dependabot-bundle --repo "$GH_REPO" --json number --jq '.number')
+          # Take the number from the create output: `gh pr view <branch>` can
+          # resolve to a stale CLOSED bundle PR that used the same head branch.
+          BUNDLE_PR_NUMBER=$(echo "$PR_URL" | grep -oE '[0-9]+$')
           echo "bundle_pr_number=$BUNDLE_PR_NUMBER" >> "$GITHUB_OUTPUT"
           echo "Opened bundle PR #$BUNDLE_PR_NUMBER bundling $COUNT Dependabot PR(s)."
 
@@ -291,8 +293,28 @@ jobs:
           BUNDLE_PR="${{ steps.discover.outputs.bundle_pr_exists == 'true' && steps.discover.outputs.bundle_pr_number || steps.open-pr.outputs.bundle_pr_number }}"
           echo "bundle_pr_number=$BUNDLE_PR" >> "$GITHUB_OUTPUT"
 
-          HEAD_SHA=$(gh pr view "$BUNDLE_PR" --repo "$GH_REPO" --json headRefOid --jq '.headRefOid')
-          echo "Waiting for CI checks on bundle PR #$BUNDLE_PR (commit $HEAD_SHA)..."
+          PR_JSON=$(gh pr view "$BUNDLE_PR" --repo "$GH_REPO" --json headRefOid,commits,files)
+          HEAD_SHA=$(echo "$PR_JSON" | jq -r '.headRefOid')
+
+          # Check CI against the latest non-version-bump commit: GITHUB_TOKEN
+          # pushes (like a bump commit from an earlier interrupted run) do not
+          # trigger pull_request CI runs, and waiting on such a SHA would spin
+          # until the grace period and fail forever on resume.
+          CHECK_SHA=$(echo "$PR_JSON" | jq -r '[.commits[] | select(.messageHeadline | startswith("chore: bump version to ") | not)] | last | .oid // empty')
+          if [ -z "$CHECK_SHA" ]; then
+            CHECK_SHA="$HEAD_SHA"
+          fi
+
+          # A bundle that touches no CI-watched file gets no CI run at all
+          # (python-app.yml is path-filtered), so expect CI only when the
+          # bundle actually changes files the workflow watches.
+          CI_FILES=$(echo "$PR_JSON" | jq -r '.files[].path' | grep -E '^([^/]+\.py|root/.*\.py|root/config\.default/.*|root/web-ui/.*|requirements\.txt|requirements-dev\.txt|pyproject\.toml|pyrightconfig\.json|release-versions/.*|\.github/workflows/python-app\.yml)$' || true)
+          if [ -n "$CI_FILES" ]; then
+            EXPECT_CI=true
+          else
+            EXPECT_CI=false
+          fi
+          echo "Waiting for CI checks on bundle PR #$BUNDLE_PR (checking commit $CHECK_SHA, expect_ci=$EXPECT_CI)..."
 
           CHECKS_STATUS=""
           waited=0
@@ -306,18 +328,26 @@ jobs:
               exit 1
             fi
 
-            runs_json=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$HEAD_SHA" --jq '[.workflow_runs[] | select(.name != "Auto-merge Dependabot PRs" and .name != "Bundle Dependabot PRs")]')
+            runs_json=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$CHECK_SHA" --jq '[.workflow_runs[] | select(.name != "Auto-merge Dependabot PRs" and .name != "Bundle Dependabot PRs")]')
             total_runs=$(echo "$runs_json" | jq 'length')
 
             if [ "$total_runs" -eq 0 ]; then
-              if [ $waited -lt $startup_grace ]; then
-                echo "Waiting for CI workflow run to register on $HEAD_SHA... (${waited}s elapsed)"
+              if [ "$EXPECT_CI" = "true" ] && [ $waited -lt $startup_grace ]; then
+                echo "Waiting for CI workflow run to register on $CHECK_SHA... (${waited}s elapsed)"
                 sleep 15
                 waited=$((waited + 15))
                 continue
-              else
-                echo "::error::No CI workflow runs registered on $HEAD_SHA within ${startup_grace}s."
+              elif [ "$EXPECT_CI" = "false" ] && [ $waited -eq 0 ]; then
+                sleep 15
+                waited=$((waited + 15))
+                continue
+              elif [ "$EXPECT_CI" = "true" ]; then
+                echo "::error::Expected CI to run on $CHECK_SHA, but no workflow runs registered within ${startup_grace}s."
                 CHECKS_STATUS="failed"
+                break
+              else
+                echo "No CI workflows triggered for this bundle (non-CI paths only)."
+                CHECKS_STATUS="none"
                 break
               fi
             fi
@@ -346,11 +376,11 @@ jobs:
           done
 
           if [ -z "$CHECKS_STATUS" ]; then
-            echo "::error::Timed out after ${max_wait}s waiting for bundle CI on $HEAD_SHA."
+            echo "::error::Timed out after ${max_wait}s waiting for bundle CI on $CHECK_SHA."
             CHECKS_STATUS="failed"
           fi
 
-          if [ "$CHECKS_STATUS" != "passed" ]; then
+          if [ "$CHECKS_STATUS" != "passed" ] && [ "$CHECKS_STATUS" != "none" ]; then
             # If Copilot (or anyone) already pushed a fix, re-dispatch and let a
             # later run resume instead of failing on a stale SHA.
             NEW_SHA=$(gh pr view "$BUNDLE_PR" --repo "$GH_REPO" --json headRefOid --jq '.headRefOid')
@@ -402,8 +432,14 @@ jobs:
             COMMIT_MSG="chore: bump version to $NEW_VERSION for dependency updates"
           fi
           git add release-versions/latest.txt root/app/version.py pyproject.toml
-          git commit -m "$COMMIT_MSG"
-          git push origin HEAD
+          if git diff --cached --quiet; then
+            # A previous interrupted run may have already committed and pushed
+            # this exact bump; the recomputed files then match the branch.
+            echo "Version bump already present on the bundle branch; nothing to commit."
+          else
+            git commit -m "$COMMIT_MSG"
+            git push origin HEAD
+          fi
 
       - name: Merge bundle PR
         if: steps.discover.outputs.has_work == 'true' && steps.prepare.outputs.bundle_ready == 'true'
