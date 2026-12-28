@@ -47,7 +47,7 @@ websockets==17.4
 httpx>=0.29.0
 
 # Model Context Protocol (MCP) server
-mcp>=2.3.0
+mcp>=2.4.1
 
 # Async SQLite for history database
 aiosqlite==0.22.1
