@@ -174,8 +174,12 @@ def _make_get_story_wrapper(
     @functools.wraps(original_get_story)
     def wrapper(self: object, *args: object, **kwargs: object) -> object:
         sink = _current_progress_sink()
-        if sink is None or args:
-            # No sink (or unexpected positional args): pass through unchanged.
+        if (
+            sink is None
+            or len(args) > 1
+            or (len(args) == 1 and "notification" in kwargs)
+        ):
+            # No sink, or unexpected/conflicting positional args: pass through unchanged.
             return original_get_story(self, *args, **kwargs)
 
         def notification(percent: float, url: str) -> None:
@@ -184,7 +188,7 @@ def _make_get_story_wrapper(
             except Exception as exc:
                 ff_logging.log_debug(f"\tProgress callback failed: {exc}")
 
-        existing = kwargs.get("notification")
+        existing = args[0] if len(args) == 1 else kwargs.get("notification")
         if existing is not None:
             existing_fn = cast(Callable[[float, str], object], existing)
 
@@ -192,9 +196,13 @@ def _make_get_story_wrapper(
                 existing_fn(percent, url)
                 notification(percent, url)
 
-            kwargs["notification"] = chained
+            effective_notification: Callable[[float, str], None] = chained
         else:
-            kwargs["notification"] = notification
+            effective_notification = notification
+
+        if len(args) == 1:
+            return original_get_story(self, effective_notification, **kwargs)
+        kwargs["notification"] = effective_notification
         return original_get_story(self, **kwargs)
 
     setattr(wrapper, _PROGRESS_PATCH_MARKER, True)

@@ -9,6 +9,7 @@ Covers:
 """
 
 from collections.abc import Callable
+import io
 import threading
 import types
 import unittest
@@ -16,6 +17,9 @@ from unittest.mock import MagicMock, patch
 
 from calibre_integration import calibredb_utils
 import config
+from fanficfare import adapters as fff_adapters
+from fanficfare import configurable as fff_configurable
+from fanficfare import writers as fff_writers
 from fanficfare.adapters.base_adapter import BaseSiteAdapter
 from models import active_urls
 from models.active_urls import ActiveUrlEntry
@@ -307,6 +311,81 @@ class TestProgressSink(unittest.TestCase):
             self.assertEqual(result, "story-result")
         finally:
             fff_runner.clear_progress_sink()
+
+    def test_wrapper_chains_positional_caller_notification_with_sink(self):
+        received: list[Callable[..., object]] = []
+
+        def fake_original(adapter: object, notification=lambda x, y: x):
+            received.append(notification)
+            return "story-result"
+
+        caller_calls: list[tuple[float, str]] = []
+
+        def caller_notification(percent: float, url: str) -> None:
+            caller_calls.append((percent, url))
+
+        sink_calls: list[tuple[float, str]] = []
+
+        def sink(percent: float, url: str) -> None:
+            sink_calls.append((percent, url))
+
+        wrapper = fff_runner._make_get_story_wrapper(fake_original)
+        fff_runner.register_progress_sink(sink)
+        try:
+            result = wrapper(object(), caller_notification)
+            self.assertEqual(result, "story-result")
+            received[0](0.25, "https://example.com/1")
+            self.assertEqual(caller_calls, [(0.25, "https://example.com/1")])
+            self.assertEqual(sink_calls, [(0.25, "https://example.com/1")])
+        finally:
+            fff_runner.clear_progress_sink()
+
+    def test_wrapper_passthrough_on_extra_positional_args(self):
+        captured: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+        def fake_original(adapter: object, *args: object, **kwargs: object):
+            captured.append((args, kwargs))
+            return "story-result"
+
+        def caller_notification(percent: float, url: str) -> None:
+            pass
+
+        sink_calls: list[tuple[float, str]] = []
+
+        def sink(percent: float, url: str) -> None:
+            sink_calls.append((percent, url))
+
+        wrapper = fff_runner._make_get_story_wrapper(fake_original)
+        fff_runner.register_progress_sink(sink)
+        try:
+            result = wrapper(object(), caller_notification, "extra")
+            self.assertEqual(result, "story-result")
+            self.assertEqual(captured, [((caller_notification, "extra"), {})])
+            self.assertEqual(sink_calls, [])
+        finally:
+            fff_runner.clear_progress_sink()
+
+    def test_real_fff_writer_reports_progress_via_positional_get_story(self):
+        calls: list[tuple[float, str]] = []
+
+        def sink(percent: float, url: str) -> None:
+            calls.append((percent, url))
+
+        conf = fff_configurable.Configuration(["test1.com"], "epub")
+        adapter = fff_adapters.getAdapter(conf, "http://test1.com?sid=1")
+        writer = fff_writers.getWriter("epub", conf, adapter)
+
+        fff_runner.register_progress_sink(sink)
+        try:
+            writer.writeStory(outstream=io.BytesIO())
+        finally:
+            fff_runner.clear_progress_sink()
+
+        self.assertGreaterEqual(len(calls), 2)
+        percentages = [p for p, _ in calls]
+        self.assertEqual(percentages, sorted(percentages))
+        self.assertGreaterEqual(percentages[-1], 0.99)
+        self.assertTrue(all(u == "http://test1.com?sid=1" for _, u in calls))
 
 
 class TestPipelineProgressWiring(unittest.TestCase):
